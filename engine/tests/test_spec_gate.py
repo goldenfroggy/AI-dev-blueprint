@@ -148,12 +148,14 @@ class SpecGateTests(unittest.TestCase):
             _run_git(root, "commit", "-m", "wip")
             self.assertEqual(run_task_gate(root, policy, state), ())
 
-            # Create new file in non-+ scope -> out-of-scope
+            # Create new file in non-+ scope -> out-of-scope with fix hint
             (root / "src" / "app" / "core" / "new.py").write_text("z = 1\n", encoding="utf-8")
             findings = check_spec_gate(root, state)
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0].path, "src/app/core/new.py")
             self.assertIn("out-of-scope", findings[0].message)
+            self.assertIsNotNone(findings[0].hint)
+            self.assertIn("spec touch", findings[0].hint or "")
             (root / "src" / "app" / "core" / "new.py").unlink()
 
             # Creating a brand-new file matching a non-+ glob fails scope gate
@@ -204,7 +206,11 @@ class SpecGateTests(unittest.TestCase):
                 base=c2,
             )
             findings = run_task_gate(root, policy, state)
-            self.assertTrue(any(f.message == "approved spec modified" for f in findings))
+            modified_finding = next(
+                f for f in findings if f.message == "approved spec modified"
+            )
+            self.assertIsNotNone(modified_finding.hint)
+            self.assertIn("git checkout", modified_finding.hint or "")
 
             # Branch switch: reset HEAD to c1 while base=c2 -> non-blocking notice
             _run_git(root, "checkout", c1)
@@ -244,6 +250,8 @@ class Tier1BudgetTests(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0].rule, "tier1-budget")
             self.assertIn("exceeds Tier 1 budget (31 > 30): write a Spec", findings[0].message)
+            self.assertIsNotNone(findings[0].hint)
+            self.assertIn("task start", findings[0].hint or "")
 
 
 class PreEditDecisionTests(unittest.TestCase):

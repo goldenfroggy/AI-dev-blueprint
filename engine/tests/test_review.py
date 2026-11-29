@@ -120,6 +120,7 @@ class ReviewTests(unittest.TestCase):
             # 1) Missing REVIEW.md
             missing = check_review_gate(root, state, fp)
             self.assertTrue(has_blocking_findings(missing))
+            self.assertIn("ai-guard task review", missing[0].hint or "")
 
             # 2) Invalid frontmatter
             rpath = review_path(root)
@@ -128,6 +129,7 @@ class ReviewTests(unittest.TestCase):
                 read_review_verdict(root)
             invalid = check_review_gate(root, state, fp)
             self.assertTrue(has_blocking_findings(invalid))
+            self.assertIn("REVIEW.md", invalid[0].hint or "")
 
             # 3) verdict: fail
             rpath.write_text(
@@ -137,6 +139,7 @@ class ReviewTests(unittest.TestCase):
             fail_v = check_review_gate(root, state, fp)
             self.assertTrue(has_blocking_findings(fail_v))
             self.assertIn("fail", fail_v[0].message)
+            self.assertIn("ai-guard task resume", fail_v[0].hint or "")
 
             # 4) Wrong diff_sha256
             rpath.write_text(
@@ -146,6 +149,7 @@ class ReviewTests(unittest.TestCase):
             wrong_fp = check_review_gate(root, state, fp)
             self.assertTrue(has_blocking_findings(wrong_fp))
             self.assertIn("diff_sha256", wrong_fp[0].message)
+            self.assertIn("ai-guard verify", wrong_fp[0].hint or "")
 
             # 5) Cross-vendor pass -> no findings
             rpath.write_text(

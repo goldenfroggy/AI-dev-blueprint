@@ -185,11 +185,20 @@ def check_spec_gate(repo_root: Path, state: TaskState) -> tuple[Finding, ...]:
     spec_norm = normalize_path(state.spec)
     spec_file = repo_root / spec_norm
 
+    spec_modified_hint = (
+        f"Revert {spec_norm} (git checkout -- {spec_norm}), or ask a human to run "
+        "'ai-guard task done --abort', update the spec, and restart the task."
+    )
     spec_modified = False
     if not spec_file.is_file():
         spec_modified = True
         findings.append(
-            Finding(rule="spec-gate", message="approved spec modified", path=spec_norm)
+            Finding(
+                rule="spec-gate",
+                message="approved spec modified",
+                path=spec_norm,
+                hint=spec_modified_hint,
+            )
         )
     else:
         current_sha = compute_file_sha256(spec_file)
@@ -200,6 +209,7 @@ def check_spec_gate(repo_root: Path, state: TaskState) -> tuple[Finding, ...]:
                     rule="spec-gate",
                     message="approved spec modified",
                     path=spec_norm,
+                    hint=spec_modified_hint,
                 )
             )
 
@@ -226,11 +236,27 @@ def check_spec_gate(repo_root: Path, state: TaskState) -> tuple[Finding, ...]:
             continue
         is_new = changed[path] in ("A", "?")
         if not is_path_in_touch_scope(path, spec_data.touch, is_new=is_new):
+            if is_new and is_path_in_touch_scope(path, spec_data.touch, is_new=False):
+                scope_hint = (
+                    f"Delete new file '{path}' (touch glob lacks '+' create prefix) "
+                    f"or ask a human to abort, add '+{path}' to spec touch, and restart."
+                )
+            elif is_new:
+                scope_hint = (
+                    f"Remove '{path}' or ask a human to abort the task, "
+                    f"add '+{path}' to spec touch, and restart."
+                )
+            else:
+                scope_hint = (
+                    f"Revert '{path}' (git checkout -- {path}) or ask a human to abort "
+                    f"the task, add '{path}' to spec touch, and restart."
+                )
             findings.append(
                 Finding(
                     rule="spec-gate",
                     message=f"out-of-scope: {path}",
                     path=path,
+                    hint=scope_hint,
                 )
             )
 
@@ -282,6 +308,11 @@ def check_tier1_budget(
                     f"exceeds Tier 1 budget ({total_lines} > {policy.tier1_max_lines}): "
                     "write a Spec"
                 ),
+                hint=(
+                    f"Trim the diff to <= {policy.tier1_max_lines} lines, or ask a human to "
+                    "run 'ai-guard task done --abort', approve a Tier 2 spec in docs/specs/, "
+                    "and run 'ai-guard task start <spec>'."
+                ),
             )
         )
 
@@ -321,30 +352,46 @@ def pre_edit_decision(
             return PreEditDecision("neutral")
         return PreEditDecision(
             "deny",
-            f"review phase: only {_REVIEW_FILE_PATH} may be edited",
+            f"review phase: only {_REVIEW_FILE_PATH} may be edited; "
+            "run 'ai-guard task resume' first to edit code.",
         )
 
     if match_glob(norm, ".verify/**"):
-        return PreEditDecision("deny", ".verify/ artifacts are engine-managed")
+        return PreEditDecision(
+            "deny",
+            ".verify/ artifacts are engine-managed; run 'ai-guard verify' or 'ai-guard task review' to update them.",
+        )
 
     if not state.unlocked:
         protected_patterns = get_protected_patterns(policy, extra_protected=extra_protected)
         exact_extra = {normalize_path(p) for p in extra_protected if normalize_path(p)}
         if norm in exact_extra or match_any(norm, protected_patterns):
-            return PreEditDecision("deny", f"protected file: {norm}")
+            return PreEditDecision(
+                "deny",
+                f"protected file: {norm}; ask a human to run 'ai-guard unlock' before editing.",
+            )
 
     if state.phase == "execute" and state.tier == 2:
         if state.spec and norm == normalize_path(state.spec):
-            return PreEditDecision("deny", f"approved spec is immutable: {norm}")
+            return PreEditDecision(
+                "deny",
+                f"approved spec is immutable: {norm}; ask a human to abort and restart if spec changes are needed.",
+            )
         if spec is None:
-            return PreEditDecision("deny", "active Tier 2 task has no loaded spec")
+            return PreEditDecision(
+                "deny",
+                "active Tier 2 task has no loaded spec; run 'ai-guard task done --abort' and restart.",
+            )
         is_new = not path_exists
         if not is_path_in_touch_scope(norm, spec.touch, is_new=is_new):
             if is_new and is_path_in_touch_scope(norm, spec.touch, is_new=False):
                 return PreEditDecision(
                     "deny",
-                    f"out-of-scope (new file requires +glob): {norm}",
+                    f"out-of-scope (new file requires +glob): {norm}; only touch-listed files may be created.",
                 )
-            return PreEditDecision("deny", f"out-of-scope: {norm}")
+            return PreEditDecision(
+                "deny",
+                f"out-of-scope: {norm}; edit only files listed in spec touch or ask a human to update and restart.",
+            )
 
     return PreEditDecision("neutral")

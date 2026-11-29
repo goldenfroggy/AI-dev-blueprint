@@ -385,6 +385,50 @@ class FormatFindingsTests(unittest.TestCase):
         )
         self.assertEqual(format_findings(()), "0 findings (0 allowed)")
 
+    def test_format_finding_renders_fix_hint_only_for_blocking_findings(self) -> None:
+        blocking = Finding(
+            rule="noqa",
+            message="x = 1  # noqa",
+            path="src/a.py",
+            line_no=1,
+            hint="Remove the suppression.",
+        )
+        allowed = Finding(
+            rule="noqa",
+            message="x = 1  # noqa",
+            path="src/a.py",
+            line_no=1,
+            allowed=True,
+            allow_reason="legacy",
+            hint="Remove the suppression.",
+        )
+        notice = Finding(
+            rule="protected",
+            message="modified",
+            path="pyproject.toml",
+            notice=True,
+            hint="Should not render",
+        )
+        self.assertEqual(
+            format_finding(blocking),
+            "src/a.py:1: [noqa] x = 1  # noqa\n  fix: Remove the suppression.",
+        )
+        self.assertNotIn("fix:", format_finding(allowed))
+        self.assertNotIn("fix:", format_finding(notice))
+
+        scanned = scan_file_diffs(
+            (
+                FileDiff(
+                    path="src/a.py",
+                    status="added",
+                    added_lines=(AddedLine(1, "x = 1  # noqa"),),
+                ),
+            ),
+            source_dirs=DEFAULT_SOURCE_DIRS,
+        )
+        self.assertIsNotNone(scanned[0].hint)
+        self.assertIn("fix:", format_findings(scanned))
+
 
 class GitIntegrationTests(unittest.TestCase):
     def test_working_mode_with_head_scans_modified_and_untracked(self) -> None:

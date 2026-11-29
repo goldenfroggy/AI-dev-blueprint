@@ -28,6 +28,13 @@ from ai_guard.stacks import Check, get_stack_checks
 
 REPORT_REL_PATH = Path(".verify") / "REPORT.md"
 _OUTPUT_TAIL_LINES = 40
+_STACK_FIX_HINTS: dict[str, str] = {
+    "ruff-lint": "Fix the lint violations reported above (or run 'uv run ruff check --fix .').",
+    "ruff-format": "Run 'uv run ruff format .' to format the modified files.",
+    "import-linter": "Fix the layer import violation so modules respect the contracts in .importlinter.",
+    "pyright": "Fix the type errors at the reported file and line numbers.",
+    "pytest": "Fix the failing implementation or test assertions so 'uv run pytest -q' passes.",
+}
 
 CommandRunner = Callable[[Sequence[str], Path], tuple[int, str]]
 TaskGateFn = Callable[[Path, Policy, TaskState], Sequence[Finding]]
@@ -350,9 +357,12 @@ def run_verify(
 
 
 def format_stack_failure(failed: CheckRunResult) -> str:
-    """Format the failing stack check name and trailing output lines."""
+    """Format the failing stack check name, trailing output lines, and fix hint."""
     lines = [f"check failed: {failed.name} (exit {failed.returncode})"]
     lines.extend(failed.output_tail)
+    hint = _STACK_FIX_HINTS.get(failed.name)
+    if hint:
+        lines.append(f"fix: {hint}")
     return "\n".join(lines)
 
 
@@ -382,6 +392,10 @@ def _check_staged_clean_worktree(repo_root: Path) -> tuple[Finding, ...]:
             rule="task-staged",
             message="commit all changes in task mode",
             path=path,
+            hint=(
+                "Stage all intended changes with 'git add -A' (or discard unwanted changes), "
+                "then re-run 'ai-guard verify' before committing."
+            ),
         )
         for path in paths
     )
@@ -393,6 +407,9 @@ def _check_report_attestation(
     expected_fp: str,
 ) -> tuple[Finding, ...]:
     rel = ".verify/REPORT.md"
+    report_hint = (
+        "Run 'ai-guard verify' after your latest edits and do not edit files before committing."
+    )
     target = report_path(repo_root)
     if not target.is_file():
         return (
@@ -400,18 +417,27 @@ def _check_report_attestation(
                 rule="report",
                 message="REPORT.md missing: run ai-guard verify",
                 path=rel,
+                hint=report_hint,
             ),
         )
     try:
         report = read_report(repo_root)
     except FrontmatterError as exc:
-        return (Finding(rule="report", message=f"invalid REPORT.md: {exc}", path=rel),)
+        return (
+            Finding(
+                rule="report",
+                message=f"invalid REPORT.md: {exc}",
+                path=rel,
+                hint=report_hint,
+            ),
+        )
     if report.head != expected_head or report.fingerprint != expected_fp:
         return (
             Finding(
                 rule="report",
                 message="fingerprint mismatch: run ai-guard verify",
                 path=rel,
+                hint=report_hint,
             ),
         )
     return ()

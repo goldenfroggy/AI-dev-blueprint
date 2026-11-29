@@ -64,6 +64,23 @@ class Finding:
     allowed: bool = False
     allow_reason: str | None = None
     notice: bool = False
+    hint: str | None = None
+
+
+_CATEGORY_HINTS: dict[str, str] = {
+    "lint-bypass": (
+        "Remove the suppression and fix the underlying lint/type error "
+        "(or ask a human to add an approved guardrail_allow entry in .blueprint.json)."
+    ),
+    "marker": (
+        "Resolve the TODO/HACK now or track it in a spec/issue "
+        "instead of leaving markers in source code."
+    ),
+    "test-weakening": (
+        "Remove the skip/xfail/only marker and fix the test or implementation "
+        "so the full suite runs."
+    ),
+}
 
 
 PATTERNS: tuple[PatternRule, ...] = (
@@ -353,6 +370,7 @@ def scan_file_diffs(
                         allow_reason=(
                             matched_allow.reason if matched_allow is not None else None
                         ),
+                        hint=_CATEGORY_HINTS.get(pattern.category),
                     )
                 )
     return tuple(findings)
@@ -505,6 +523,10 @@ def check_protected_files(
                         rule="protected",
                         message=f"{fd.status} while locked",
                         path=fd.path,
+                        hint=(
+                            f"Revert {fd.path} (git checkout -- {fd.path}), or ask a human "
+                            "to run 'ai-guard unlock' before editing protected config."
+                        ),
                     )
                 )
     return tuple(findings)
@@ -520,6 +542,7 @@ def check_verify_staged(file_diffs: Sequence[FileDiff]) -> tuple[Finding, ...]:
                     rule="verify-staged",
                     message=".verify/ files must not be staged",
                     path=fd.path,
+                    hint="Unstage .verify/ files with 'git reset HEAD -- .verify' (keep .verify/ in .gitignore).",
                 )
             )
     return tuple(findings)
@@ -532,11 +555,13 @@ def check_hooks_path(
 ) -> tuple[Finding, ...]:
     """Verify git config core.hooksPath matches the expected hook directory."""
     actual = get_git_config(repo_root, "core.hooksPath")
+    hint = f"Run 'git config core.hooksPath {expected}' from the repository root."
     if actual is None:
         return (
             Finding(
                 rule="hooks-path",
                 message=f"core.hooksPath is not set (expected {expected!r})",
+                hint=hint,
             ),
         )
     if actual != expected:
@@ -544,6 +569,7 @@ def check_hooks_path(
             Finding(
                 rule="hooks-path",
                 message=f"core.hooksPath is {actual!r} (expected {expected!r})",
+                hint=hint,
             ),
         )
     return ()
@@ -618,7 +644,10 @@ def format_finding(finding: Finding) -> str:
     else:
         tag = ""
 
-    return f"{prefix}[{finding.rule}]{tag} {finding.message}"
+    line = f"{prefix}[{finding.rule}]{tag} {finding.message}"
+    if finding.hint and not finding.allowed and not finding.notice:
+        return f"{line}\n  fix: {finding.hint}"
+    return line
 
 
 def format_findings(findings: Sequence[Finding]) -> str:

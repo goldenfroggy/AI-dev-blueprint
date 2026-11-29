@@ -230,6 +230,7 @@ class VerifyPipelineTests(unittest.TestCase):
             formatted = format_verify_result(fail_res)
             self.assertIn("pyright", formatted)
             self.assertIn("error: type mismatch", formatted)
+            self.assertIn("fix:", formatted)
 
             # Re-seed REPORT.md.
             run_verify(root, policy, runner=lambda _a, _c: (0, "ok"))

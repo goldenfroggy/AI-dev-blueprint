@@ -226,13 +226,28 @@ def check_review_gate(
                 rule="review",
                 message=".verify/REVIEW.md missing: run task review and write verdict",
                 path=rel,
+                hint=(
+                    "Run 'ai-guard task review' to generate .verify/REVIEW_BUNDLE.md, "
+                    "then have [Reviewer] write .verify/REVIEW.md with verdict: pass "
+                    "and the bundle fingerprint."
+                ),
             ),
         )
 
     try:
         review = read_review_verdict(repo_root)
     except ReviewError as exc:
-        return (Finding(rule="review", message=str(exc), path=rel),)
+        return (
+            Finding(
+                rule="review",
+                message=str(exc),
+                path=rel,
+                hint=(
+                    "Fix .verify/REVIEW.md front-matter (required keys: verdict, diff_sha256) "
+                    "using the template in .verify/REVIEW_BUNDLE.md."
+                ),
+            ),
+        )
 
     findings: list[Finding] = []
     if review.verdict != "pass":
@@ -241,6 +256,10 @@ def check_review_gate(
                 rule="review",
                 message=f"REVIEW.md verdict is {review.verdict!r} (expected 'pass')",
                 path=rel,
+                hint=(
+                    "Run 'ai-guard task resume', fix the review findings, "
+                    "re-run 'ai-guard verify', then run 'ai-guard task review' for a fresh review."
+                ),
             )
         )
     if review.diff_sha256 != current_fingerprint:
@@ -249,6 +268,10 @@ def check_review_gate(
                 rule="review",
                 message="REVIEW.md diff_sha256 does not match current fingerprint",
                 path=rel,
+                hint=(
+                    "Run 'ai-guard verify' and 'ai-guard task review', then have [Reviewer] "
+                    "update .verify/REVIEW.md with the new bundle fingerprint."
+                ),
             )
         )
 

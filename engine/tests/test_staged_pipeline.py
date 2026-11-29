@@ -212,7 +212,9 @@ class StagedPipelineTests(unittest.TestCase):
             dirty_res = run_staged_pipeline(root, policy, runner=ok_runner)
             self.assertFalse(dirty_res.passed)
             self.assertEqual(runner_calls, 0)
-            self.assertIn("commit all changes in task mode", format_staged_result(dirty_res))
+            dirty_out = format_staged_result(dirty_res)
+            self.assertIn("commit all changes in task mode", dirty_out)
+            self.assertIn("fix: Stage all intended changes", dirty_out)
 
             (root / "extra.txt").unlink()
             _run_git(root, "add", "src/a.py")
@@ -221,7 +223,9 @@ class StagedPipelineTests(unittest.TestCase):
             no_rep = run_staged_pipeline(root, policy, runner=ok_runner)
             self.assertFalse(no_rep.passed)
             self.assertEqual(runner_calls, 3)
-            self.assertIn("REPORT.md missing", format_staged_result(no_rep))
+            no_rep_out = format_staged_result(no_rep)
+            self.assertIn("REPORT.md missing", no_rep_out)
+            self.assertIn("fix: Run 'ai-guard verify'", no_rep_out)
 
             # 3) Mismatched REPORT.md fingerprint fails
             fp = compute_tree_fingerprint(root)
