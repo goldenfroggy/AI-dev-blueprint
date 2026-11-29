@@ -88,6 +88,29 @@ def git_diff(
     return run_git(args, cwd=repo_root).stdout
 
 
+def get_git_dir(repo_root: Path) -> Path:
+    """Return the resolved git directory for repo_root."""
+    result = run_git(["rev-parse", "--git-dir"], cwd=repo_root)
+    raw = result.stdout.strip()
+    if not raw:
+        raise GitError("Unable to determine git directory")
+    git_dir = Path(raw)
+    if not git_dir.is_absolute():
+        git_dir = repo_root / git_dir
+    return git_dir.resolve()
+
+
+def get_git_config(repo_root: Path, key: str) -> str | None:
+    """Return the value of a git config key, or None if unset."""
+    result = run_git(["config", "--get", key], cwd=repo_root, check=False)
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if result.returncode == 1:
+        return None
+    detail = result.stderr.strip() or f"git config --get {key} failed (exit {result.returncode})"
+    raise GitError(detail)
+
+
 def list_untracked_files(repo_root: Path) -> tuple[str, ...]:
     """Return normalized repo-relative paths of untracked non-ignored files."""
     result = run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo_root)

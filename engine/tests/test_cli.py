@@ -117,27 +117,31 @@ class CliSkeletonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_git_repo(root)
-            _write_blueprint(root, {"engine": ">=0.1,<0.2"})
+            subprocess.run(
+                ["git", "config", "core.hooksPath", ".githooks"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            _write_blueprint(root, {"protected_files": []})
             subdir = root / "src" / "pkg"
             subdir.mkdir(parents=True)
 
             for ver in ("0.1.3", "0.1.0.dev0"):
                 with self.subTest(version=ver):
                     with mock.patch("ai_guard.cli.__version__", ver):
-                        code, _stdout, stderr = _run_in_dir(
+                        code, stdout, stderr = _run_in_dir(
                             subdir, ["check", "--working"]
                         )
-                    self.assertEqual(code, cli.EXIT_USAGE)
-                    self.assertIn("not implemented", stderr)
+                    self.assertEqual(code, cli.EXIT_OK)
+                    self.assertEqual(stderr, "")
+                    self.assertIn("0 findings (0 allowed)", stdout)
 
-    def test_all_gated_commands_pass_gate_and_return_not_implemented(self) -> None:
+    def test_unimplemented_gated_commands_pass_gate_and_return_not_implemented(
+        self,
+    ) -> None:
         commands = [
-            ["check", "--working"],
-            ["check", "--staged"],
-            ["check", "--range", "main...HEAD"],
-            ["lock"],
-            ["unlock"],
-            ["status"],
             ["verify", "--fast", "--no-report"],
             ["ci", "--base", "main"],
             ["task", "start", "docs/specs/a.md", "--executor", "openai/gpt"],
@@ -157,6 +161,36 @@ class CliSkeletonTests(unittest.TestCase):
                     code, _stdout, stderr = _run_in_dir(root, argv)
                     self.assertEqual(code, cli.EXIT_USAGE)
                     self.assertIn("not implemented", stderr)
+
+    def test_s1_gated_commands_execute_through_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            subprocess.run(
+                ["git", "config", "core.hooksPath", ".githooks"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            _write_blueprint(root)
+            (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            try:
+                for argv in (
+                    ["lock"],
+                    ["status"],
+                    ["check", "--working"],
+                    ["check", "--staged"],
+                    ["unlock"],
+                ):
+                    with self.subTest(argv=argv):
+                        code, stdout, _stderr = _run_in_dir(root, argv)
+                        self.assertEqual(code, cli.EXIT_OK)
+                        self.assertTrue(stdout.strip())
+            finally:
+                for p in (root / ".blueprint.json", root / "pyproject.toml"):
+                    if p.exists():
+                        os.chmod(p, 0o644)
 
     def test_compatibility_gate_failure_returns_three_with_install_hint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

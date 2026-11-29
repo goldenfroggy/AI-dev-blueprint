@@ -9,7 +9,22 @@ from pathlib import Path
 
 from ai_guard import __version__
 from ai_guard.core.gitutil import GitError, find_repo_root
+from ai_guard.core.guardrails import (
+    DiffMode,
+    check_repo,
+    format_findings,
+    has_blocking_findings,
+)
+from ai_guard.core.lock import (
+    format_lock_result,
+    format_status,
+    format_unlock_result,
+    get_lock_status,
+    lock_repo,
+    unlock_repo,
+)
 from ai_guard.core.policy import Policy, PolicyError, load_policy
+from ai_guard.core.state import StateError
 from ai_guard.core.version import satisfies
 
 EXIT_OK = 0
@@ -129,7 +144,45 @@ def _dispatch(
     repo_root: Path | None,
     policy: Policy | None,
 ) -> int:
-    del repo_root, policy
+    if args.command == "check":
+        assert repo_root is not None and policy is not None
+        if args.working:
+            mode: DiffMode = "working"
+        elif args.staged:
+            mode = "staged"
+        else:
+            mode = "range"
+        findings = check_repo(
+            repo_root,
+            policy,
+            mode=mode,
+            diff_range=args.diff_range,
+        )
+        print(format_findings(findings))
+        return EXIT_FAIL if has_blocking_findings(findings) else EXIT_OK
+
+    if args.command == "lock":
+        assert repo_root is not None and policy is not None
+        lock_res = lock_repo(repo_root, policy)
+        print(format_lock_result(lock_res))
+        for warning in lock_res.warnings:
+            print(warning, file=sys.stderr)
+        return EXIT_OK
+
+    if args.command == "unlock":
+        assert repo_root is not None and policy is not None
+        unlock_res = unlock_repo(repo_root, policy)
+        print(format_unlock_result(unlock_res))
+        return EXIT_OK
+
+    if args.command == "status":
+        assert repo_root is not None and policy is not None
+        repo_status = get_lock_status(repo_root, policy)
+        print(format_status(repo_status))
+        for warning in repo_status.warnings:
+            print(warning, file=sys.stderr)
+        return EXIT_OK
+
     print(f"ai-guard {_command_label(args)}: not implemented", file=sys.stderr)
     return EXIT_USAGE
 
@@ -161,7 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             repo_root, policy = None, None
         return _dispatch(args, repo_root, policy)
-    except (GitError, PolicyError, CompatibilityError) as exc:
+    except (GitError, PolicyError, CompatibilityError, StateError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
     except Exception as exc:

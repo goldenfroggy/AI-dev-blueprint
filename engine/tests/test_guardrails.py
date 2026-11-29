@@ -18,15 +18,22 @@ from ai_guard.core.guardrails import (
     AddedLine,
     FileDiff,
     Finding,
+    check_hooks_path,
+    check_protected_files,
+    check_repo,
+    check_verify_staged,
     collect_diff_files,
+    expand_protected_files,
     format_finding,
     format_findings,
+    get_protected_patterns,
     has_blocking_findings,
     parse_unified_diff,
     scan_file_diffs,
     scan_repo,
 )
 from ai_guard.core.policy import AllowRule, DEFAULT_SOURCE_DIRS, PolicyError, load_policy
+from ai_guard.core.state import set_unlocked
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "diffs"
 
@@ -510,6 +517,256 @@ class GitIntegrationTests(unittest.TestCase):
 
         self.assertEqual(code, cli.EXIT_CONFIG)
         self.assertIn("does-not-exist", stderr.getvalue())
+
+
+def _run_cli(cwd: Path, argv: list[str]) -> tuple[int, str, str]:
+    prev = Path.cwd()
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    os.chdir(cwd)
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(argv)
+    finally:
+        os.chdir(prev)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+class ProtectedAndFloorGuardsTests(unittest.TestCase):
+    def test_expand_protected_files_handles_globs_extra_dirs_and_unmatched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            _write_blueprint(
+                root,
+                {
+                    "protected_files": [
+                        "pyproject.toml",
+                        ".github/workflows/*",
+                        "docs/prompts/**",
+                        "missing.cfg",
+                        "docs/prompts/dir_only",
+                    ]
+                },
+            )
+            (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+            (root / "docs" / "prompts" / "sub").mkdir(parents=True)
+            (root / "docs" / "prompts" / "sub" / "p.md").write_text("hi\n", encoding="utf-8")
+            # Directory matching exact non-glob pattern must not be returned as a file.
+            (root / "docs" / "prompts" / "dir_only").mkdir()
+            (root / ".claude").mkdir()
+            (root / ".claude" / "settings.json").write_text("{}\n", encoding="utf-8")
+
+            policy = load_policy(root)
+            patterns = get_protected_patterns(policy)
+            matched, unmatched = expand_protected_files(
+                root,
+                patterns,
+                extra_files=(".claude/settings.json", ".claude/missing.json"),
+            )
+
+            self.assertEqual(
+                matched,
+                (
+                    ".blueprint.json",
+                    ".claude/settings.json",
+                    ".github/workflows/ci.yml",
+                    "docs/prompts/sub/p.md",
+                    "pyproject.toml",
+                ),
+            )
+            self.assertEqual(unmatched, ("missing.cfg", "docs/prompts/dir_only"))
+
+    def test_protected_files_detected_across_modes_and_unlock_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            _run_git(root, "config", "core.hooksPath", ".githooks")
+            _write_blueprint(
+                root,
+                {
+                    "protected_files": [
+                        "pyproject.toml",
+                        ".github/workflows/*",
+                        "AGENTS.md",
+                    ]
+                },
+            )
+            (root / "pyproject.toml").write_text("v = 1\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# agents\n", encoding="utf-8")
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+
+            # Initial commit (no HEAD) with staged protected files passes protected check.
+            _run_git(root, "add", ".")
+            policy = load_policy(root)
+            initial_findings = check_repo(root, policy, mode="staged")
+            self.assertEqual(initial_findings, ())
+            self.assertFalse(has_blocking_findings(initial_findings))
+
+            _run_git(root, "commit", "-m", "initial")
+            base_sha = _run_git(root, "rev-parse", "HEAD").strip()
+
+            # Modify, delete, and add untracked file matching protected glob while locked.
+            (root / "pyproject.toml").write_text("v = 2\n", encoding="utf-8")
+            (root / "AGENTS.md").unlink()
+            (root / ".github" / "workflows" / "extra.yml").write_text("name: x\n", encoding="utf-8")
+
+            working_locked = check_repo(root, policy, mode="working")
+            self.assertTrue(has_blocking_findings(working_locked))
+            self.assertEqual(
+                {(f.path, f.rule, f.message) for f in working_locked},
+                {
+                    ("pyproject.toml", "protected", "modified while locked"),
+                    ("AGENTS.md", "protected", "deleted while locked"),
+                    (".github/workflows/extra.yml", "protected", "added while locked"),
+                },
+            )
+
+            # Stage changes while locked -> check --staged fails.
+            _run_git(root, "add", "-A")
+            staged_locked = check_repo(root, policy, mode="staged")
+            self.assertTrue(has_blocking_findings(staged_locked))
+            code, stdout, _stderr = _run_cli(root, ["check", "--staged"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("[protected] modified while locked", stdout)
+
+            # Unlock -> check --working and check --staged pass.
+            set_unlocked(root, True)
+            self.assertEqual(check_repo(root, policy, mode="working"), ())
+            self.assertEqual(check_repo(root, policy, mode="staged"), ())
+
+            # Re-locking before commit rejects staged protected changes.
+            set_unlocked(root, False)
+            self.assertTrue(has_blocking_findings(check_repo(root, policy, mode="staged")))
+
+            # Unlock, commit, and verify --range emits non-blocking notice.
+            set_unlocked(root, True)
+            _run_git(root, "commit", "-m", "update protected")
+            head_sha = _run_git(root, "rev-parse", "HEAD").strip()
+            set_unlocked(root, False)
+
+            range_findings = check_repo(
+                root, policy, mode="range", diff_range=f"{base_sha}...{head_sha}"
+            )
+            self.assertFalse(has_blocking_findings(range_findings))
+            self.assertEqual(len(range_findings), 3)
+            self.assertTrue(all(f.notice and f.rule == "protected" for f in range_findings))
+            code, stdout, _stderr = _run_cli(
+                root, ["check", "--range", f"{base_sha}...{head_sha}"]
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertIn("[protected] (notice)", stdout)
+            self.assertIn("0 findings (0 allowed, 3 notices)", stdout)
+
+    def test_rename_of_protected_file_detected(self) -> None:
+        diffs = (
+            FileDiff(path="pyproject.toml", status="deleted"),
+            FileDiff(path="pyproject.bak", status="added"),
+        )
+        findings = check_protected_files(
+            diffs,
+            ("pyproject.toml",),
+            mode="staged",
+            unlocked=False,
+            repo_has_head=True,
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].path, "pyproject.toml")
+        self.assertEqual(findings[0].message, "deleted while locked")
+
+    def test_verify_staging_guard_only_runs_in_staged_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            _run_git(root, "config", "core.hooksPath", ".githooks")
+            _write_blueprint(root, {"protected_files": []})
+            (root / "src").mkdir()
+            (root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(root, "add", ".")
+            _run_git(root, "commit", "-m", "initial")
+
+            (root / ".verify" / "sub").mkdir(parents=True)
+            (root / ".verify" / "REPORT.md").write_text("ok\n", encoding="utf-8")
+            (root / ".verify" / "sub" / "empty.txt").write_text("", encoding="utf-8")
+
+            policy = load_policy(root)
+            # Untracked .verify/ files do not fail --working.
+            self.assertEqual(check_repo(root, policy, mode="working"), ())
+
+            # Force-staging .verify/ files fails --staged.
+            _run_git(root, "add", "-f", ".verify/REPORT.md", ".verify/sub/empty.txt")
+            staged = check_repo(root, policy, mode="staged")
+            self.assertTrue(has_blocking_findings(staged))
+            self.assertEqual(
+                {(f.path, f.rule) for f in staged},
+                {
+                    (".verify/REPORT.md", "verify-staged"),
+                    (".verify/sub/empty.txt", "verify-staged"),
+                },
+            )
+            code, stdout, _stderr = _run_cli(root, ["check", "--staged"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("[verify-staged]", stdout)
+
+            # Deleted .verify/ cleanup staged is allowed.
+            self.assertEqual(
+                check_verify_staged((FileDiff(path=".verify/REPORT.md", status="deleted"),)),
+                (),
+            )
+
+    def test_hooks_path_guard_across_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            _write_blueprint(root, {"protected_files": []})
+            (root / "README.md").write_text("hi\n", encoding="utf-8")
+            _run_git(root, "add", ".")
+            _run_git(root, "commit", "-m", "initial")
+            sha = _run_git(root, "rev-parse", "HEAD").strip()
+
+            policy = load_policy(root)
+            # Unset core.hooksPath fails working and staged, skips range.
+            self.assertEqual(
+                [f.rule for f in check_hooks_path(root)],
+                ["hooks-path"],
+            )
+            code, stdout, _stderr = _run_cli(root, ["check", "--working"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("[hooks-path]", stdout)
+            self.assertEqual(
+                [f.rule for f in check_repo(root, policy, mode="staged")],
+                ["hooks-path"],
+            )
+            self.assertEqual(
+                check_repo(root, policy, mode="range", diff_range=f"{sha}...{sha}"),
+                (),
+            )
+
+            # Wrong value fails.
+            _run_git(root, "config", "core.hooksPath", ".hooks")
+            wrong = check_hooks_path(root)
+            self.assertEqual(len(wrong), 1)
+            self.assertIn(".hooks", wrong[0].message)
+
+            # Expected value passes.
+            _run_git(root, "config", "core.hooksPath", ".githooks")
+            self.assertEqual(check_hooks_path(root), ())
+            code, _stdout, _stderr = _run_cli(root, ["check", "--working"])
+            self.assertEqual(code, cli.EXIT_OK)
+
+    def test_check_range_invalid_ref_returns_exit_three(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            _write_blueprint(root, {"protected_files": []})
+            code, _stdout, stderr = _run_cli(
+                root, ["check", "--range", "nonexistent_ref...HEAD"]
+            )
+        self.assertEqual(code, cli.EXIT_CONFIG)
+        self.assertTrue(stderr.strip())
 
 
 if __name__ == "__main__":

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ai_guard.core.gitutil import git_diff, list_untracked_files
+from ai_guard.core.gitutil import (
+    get_git_config,
+    git_diff,
+    has_head,
+    list_untracked_files,
+)
 from ai_guard.core.globs import match_any, match_glob, normalize_path
-from ai_guard.core.policy import AllowRule, Policy, PolicyError
+from ai_guard.core.policy import POLICY_FILENAME, AllowRule, Policy, PolicyError
+from ai_guard.core.state import load_state
 
 DiffMode = Literal["working", "staged", "range"]
 FileStatus = Literal["added", "modified", "deleted"]
@@ -56,6 +63,7 @@ class Finding:
     line_no: int | None = None
     allowed: bool = False
     allow_reason: str | None = None
+    notice: bool = False
 
 
 PATTERNS: tuple[PatternRule, ...] = (
@@ -366,9 +374,230 @@ def scan_repo(
     )
 
 
+def get_protected_patterns(
+    policy: Policy,
+    *,
+    extra_protected: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Return deduplicated normalized protected patterns from policy and adapters."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in (*policy.protected_files, *extra_protected, POLICY_FILENAME):
+        norm = normalize_path(raw)
+        if norm and norm not in seen:
+            ordered.append(norm)
+            seen.add(norm)
+    return tuple(ordered)
+
+
+def _static_prefix_dir(repo_root: Path, pattern: str) -> Path:
+    """Return the deepest static directory prefix before any wildcard segment."""
+    prefix_parts: list[str] = []
+    for segment in pattern.split("/"):
+        if "*" in segment or "?" in segment:
+            break
+        if segment:
+            prefix_parts.append(segment)
+    return repo_root.joinpath(*prefix_parts) if prefix_parts else repo_root
+
+
+def expand_protected_files(
+    repo_root: Path,
+    patterns: Sequence[str],
+    *,
+    extra_files: Sequence[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Expand protected globs to existing regular files and report unmatched patterns."""
+    matched: set[str] = set()
+    unmatched: list[str] = []
+    seen_patterns: set[str] = set()
+
+    for raw in patterns:
+        norm = normalize_path(raw)
+        if not norm or norm in seen_patterns:
+            continue
+        seen_patterns.add(norm)
+
+        if "*" not in norm and "?" not in norm:
+            candidate = repo_root / norm
+            if candidate.is_file() and not candidate.is_symlink():
+                matched.add(norm)
+            else:
+                unmatched.append(norm)
+            continue
+
+        prefix_dir = _static_prefix_dir(repo_root, norm)
+        if not prefix_dir.is_dir() or prefix_dir.is_symlink():
+            unmatched.append(norm)
+            continue
+
+        pattern_matched = False
+        for dirpath, dirnames, filenames in os.walk(
+            prefix_dir, topdown=True, followlinks=False
+        ):
+            current_dir = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not (current_dir == repo_root and d == ".git")
+                and not (current_dir / d).is_symlink()
+            ]
+            for filename in filenames:
+                full = current_dir / filename
+                if full.is_symlink() or not full.is_file():
+                    continue
+                rel = normalize_path(full.relative_to(repo_root).as_posix())
+                if match_glob(rel, norm):
+                    matched.add(rel)
+                    pattern_matched = True
+
+        if not pattern_matched:
+            unmatched.append(norm)
+
+    for raw in extra_files:
+        norm = normalize_path(raw)
+        if not norm:
+            continue
+        candidate = repo_root / norm
+        if candidate.is_file() and not candidate.is_symlink():
+            matched.add(norm)
+
+    return tuple(sorted(matched)), tuple(unmatched)
+
+
+def check_protected_files(
+    file_diffs: Sequence[FileDiff],
+    protected_patterns: Sequence[str],
+    *,
+    mode: DiffMode,
+    unlocked: bool,
+    repo_has_head: bool,
+    extra_protected: Sequence[str] = (),
+) -> tuple[Finding, ...]:
+    """Check diff entries against the protected set for the active mode."""
+    if mode in ("working", "staged") and (not repo_has_head or unlocked):
+        return ()
+
+    exact_extra = {normalize_path(p) for p in extra_protected if normalize_path(p)}
+    all_patterns: list[str] = []
+    seen: set[str] = set()
+    for raw in (*protected_patterns, POLICY_FILENAME):
+        norm = normalize_path(raw)
+        if norm and norm not in seen:
+            all_patterns.append(norm)
+            seen.add(norm)
+
+    findings: list[Finding] = []
+    for fd in file_diffs:
+        if fd.path in exact_extra or match_any(fd.path, all_patterns):
+            if mode == "range":
+                findings.append(
+                    Finding(
+                        rule="protected",
+                        message=fd.status,
+                        path=fd.path,
+                        notice=True,
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        rule="protected",
+                        message=f"{fd.status} while locked",
+                        path=fd.path,
+                    )
+                )
+    return tuple(findings)
+
+
+def check_verify_staged(file_diffs: Sequence[FileDiff]) -> tuple[Finding, ...]:
+    """Flag any added or modified file staged under .verify/."""
+    findings: list[Finding] = []
+    for fd in file_diffs:
+        if fd.status != "deleted" and match_glob(fd.path, ".verify/**"):
+            findings.append(
+                Finding(
+                    rule="verify-staged",
+                    message=".verify/ files must not be staged",
+                    path=fd.path,
+                )
+            )
+    return tuple(findings)
+
+
+def check_hooks_path(
+    repo_root: Path,
+    *,
+    expected: str = ".githooks",
+) -> tuple[Finding, ...]:
+    """Verify git config core.hooksPath matches the expected hook directory."""
+    actual = get_git_config(repo_root, "core.hooksPath")
+    if actual is None:
+        return (
+            Finding(
+                rule="hooks-path",
+                message=f"core.hooksPath is not set (expected {expected!r})",
+            ),
+        )
+    if actual != expected:
+        return (
+            Finding(
+                rule="hooks-path",
+                message=f"core.hooksPath is {actual!r} (expected {expected!r})",
+            ),
+        )
+    return ()
+
+
+def check_repo(
+    repo_root: Path,
+    policy: Policy,
+    *,
+    mode: DiffMode,
+    diff_range: str | None = None,
+    unlocked: bool | None = None,
+    extra_protected: Sequence[str] = (),
+) -> tuple[Finding, ...]:
+    """Run all guardrail checks for working, staged, or range mode."""
+    file_diffs = collect_diff_files(repo_root, mode=mode, diff_range=diff_range)
+    findings: list[Finding] = list(
+        scan_file_diffs(
+            file_diffs,
+            source_dirs=policy.source_dirs,
+            allow_rules=policy.guardrail_allow,
+        )
+    )
+
+    is_unlocked = (
+        load_state(repo_root).unlocked
+        if (unlocked is None and mode in ("working", "staged"))
+        else bool(unlocked)
+    )
+    repo_has_head = has_head(repo_root) if mode in ("working", "staged") else True
+
+    findings.extend(
+        check_protected_files(
+            file_diffs,
+            get_protected_patterns(policy, extra_protected=extra_protected),
+            mode=mode,
+            unlocked=is_unlocked,
+            repo_has_head=repo_has_head,
+            extra_protected=extra_protected,
+        )
+    )
+
+    if mode == "staged":
+        findings.extend(check_verify_staged(file_diffs))
+
+    if mode in ("working", "staged"):
+        findings.extend(check_hooks_path(repo_root))
+
+    return tuple(findings)
+
+
 def has_blocking_findings(findings: Sequence[Finding]) -> bool:
-    """Return True if at least one finding is not allowed."""
-    return any(not finding.allowed for finding in findings)
+    """Return True if at least one finding is neither allowed nor a notice."""
+    return any(not finding.allowed and not finding.notice for finding in findings)
 
 
 def format_finding(finding: Finding) -> str:
@@ -380,21 +609,32 @@ def format_finding(finding: Finding) -> str:
     else:
         prefix = ""
 
-    if finding.allowed and finding.allow_reason:
-        allowed_part = f" (allowed: {finding.allow_reason})"
+    if finding.notice:
+        tag = " (notice)"
+    elif finding.allowed and finding.allow_reason:
+        tag = f" (allowed: {finding.allow_reason})"
     elif finding.allowed:
-        allowed_part = " (allowed)"
+        tag = " (allowed)"
     else:
-        allowed_part = ""
+        tag = ""
 
-    return f"{prefix}[{finding.rule}]{allowed_part} {finding.message}"
+    return f"{prefix}[{finding.rule}]{tag} {finding.message}"
 
 
 def format_findings(findings: Sequence[Finding]) -> str:
     """Format all findings plus the summary line."""
     lines = [format_finding(finding) for finding in findings]
-    total = len(findings)
-    allowed_count = sum(1 for finding in findings if finding.allowed)
-    noun = "finding" if total == 1 else "findings"
-    lines.append(f"{total} {noun} ({allowed_count} allowed)")
+    notice_count = sum(1 for finding in findings if finding.notice)
+    finding_total = len(findings) - notice_count
+    allowed_count = sum(
+        1 for finding in findings if finding.allowed and not finding.notice
+    )
+    noun = "finding" if finding_total == 1 else "findings"
+    if notice_count:
+        notice_noun = "notice" if notice_count == 1 else "notices"
+        lines.append(
+            f"{finding_total} {noun} ({allowed_count} allowed, {notice_count} {notice_noun})"
+        )
+    else:
+        lines.append(f"{finding_total} {noun} ({allowed_count} allowed)")
     return "\n".join(lines)
