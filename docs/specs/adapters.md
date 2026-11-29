@@ -11,7 +11,12 @@ touch:
   - +engine/src/ai_guard/adapters/antigravity.py
   - +engine/src/ai_guard/doctor.py
   - engine/src/ai_guard/cli.py
+  - engine/src/ai_guard/core/policy.py
+  - engine/src/ai_guard/core/guardrails.py
+  - engine/src/ai_guard/core/lock.py
   - engine/src/ai_guard/core/verify.py
+  - engine/src/ai_guard/core/ci.py
+  - copier.yml
   - +engine/tests/test_rules.py
   - +engine/tests/test_adapters.py
   - +engine/tests/test_doctor.py
@@ -76,7 +81,9 @@ class Decision:
 - Else, `loop_guard` true → `neutral`, plus a warning on stderr.
 - Else → `deny` with `Run ai-guard verify until green before finishing. Stop and report if blocked by ambiguity.`
 
-**Failure policy:** an exception in `PreEdit` / `PreShell` → `deny` with `ai-guard internal error: <message>`. An exception in `PostEdit` / `Stop` → `neutral`, plus a warning. The floor catches anything missed.
+**Failure policy:** an exception in `PreEdit` / `PreShell` → `deny` with `ai-guard internal error: <message> (run 'ai-guard doctor' to check the installation)`. An exception in `PostEdit` / `Stop` → `neutral`, plus a warning. The floor catches anything missed.
+
+**Actionable reasons:** every `deny` and `ask` `Decision.reason` must state how to fix or proceed, not merely forbid the action (`PreEdit` reuses `spec_gate.pre_edit_decision`; `PreShell` Bypass/Tamper/Project state the allowed path such as running `git commit` normally, asking a human to run `ai-guard unlock`, or modifying `.blueprint.json` after unlock; `PostEdit` includes formatted findings with `fix:` hints; `Stop` instructs running `ai-guard verify`).
 
 ### 2.3 Hook entry
 
@@ -189,13 +196,13 @@ L3: the user-level terminal permission policy stays recommended (auto-allow read
 
 ### 2.8 `adapters sync [--check]`
 
-- `sync`: for each harness in `policy.harnesses`, write `files()`. Delete existing files in `owned_paths()` of known adapters that are not enabled. If a target is read-only → exit 1 `run ai-guard unlock first`.
-- `--check`: compare content (newline-normalized). Missing, different, or stale files → list them and exit 1.
+- `sync`: for each harness in `policy.harnesses`, write `files()`. Delete existing files in `owned_paths()` of known adapters that are not enabled. If a target is read-only → exit 1 with actionable fix (`<path> is read-only; run 'ai-guard unlock', then 'ai-guard adapters sync', then 'ai-guard lock'`).
+- `--check`: compare content (newline-normalized). Missing, different, or stale files → list them and exit 1 with `fix: run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock' (or revert manual edits to generated files)`.
 - All `owned_paths()` of enabled adapters join the protected set.
 
 ### 2.9 `doctor [--ci]`
 
-Prints `[ok|warn|fail] <check>: <detail>`. Exit 1 if any `fail`.
+Prints `[ok|warn|fail] <check>: <detail>`. Every `[fail]` and `[warn]` item must include an explicit `fix:` line or hint telling the user/agent the exact command or configuration change to resolve it. Exit 1 if any `fail`.
 
 | Check | Local | `--ci` |
 | :--- | :--- | :--- |
@@ -232,6 +239,7 @@ See front-matter `touch`.
 - **Given** `adapters sync` followed by a manual edit of `CLAUDE.md`, **then** `sync --check` exits 1 and lists `CLAUDE.md`.
 - **Given** `claude` removed from `harnesses`, **then** `sync` deletes `CLAUDE.md` and `.claude/settings.json`.
 - **Given** an internal exception in `PreShell`, **then** deny with `ai-guard internal error`.
+- **Given** any `PreEdit`/`PreShell` denial, `adapters sync --check` drift failure, or `doctor` `[fail]`/`[warn]`, **then** the output includes an actionable fix command or step (not only a prohibition).
 - S4 exit criteria in PLAN.md pass in live Claude Code and Antigravity sessions.
 
 ## 6. Atomic TDD steps

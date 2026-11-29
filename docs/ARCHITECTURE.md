@@ -21,6 +21,7 @@ It is a hybrid monorepo:
 5. **Human in the loop.** The human approves Specs, starts and finishes tasks, unlocks config, commits and pushes.
 6. **Cross-platform.** Windows (PowerShell, Git Bash), native Linux, and WSL (ext4 and `/mnt/*`). The engine runtime uses Python 3.10+ stdlib only. macOS is not tested.
 7. **Versioned, zero-friction upgrades.** Patch releases inside a project's compatible engine range apply without `copier update`. An engine outside the range fails loudly.
+8. **Actionable diagnostics.** Every blocking check, hook denial, drift error, and diagnostic failure must explain how to fix the issue (exact command or next step), not merely state that the action is forbidden.
 
 ## 3. Threat model
 
