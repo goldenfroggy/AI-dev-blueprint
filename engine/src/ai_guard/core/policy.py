@@ -98,6 +98,8 @@ def _require_str_list(
 def _parse_guardrail_allow(value: object, source: str) -> tuple[AllowRule, ...]:
     if not isinstance(value, list):
         raise PolicyError(f"{source}: 'guardrail_allow' must be a list")
+    from ai_guard.core.guardrails import PATTERN_IDS
+
     rules: list[AllowRule] = []
     for idx, entry in enumerate(value):
         if not isinstance(entry, dict):
@@ -121,6 +123,10 @@ def _parse_guardrail_allow(value: object, source: str) -> tuple[AllowRule, ...]:
         pattern = _require_non_empty_str(
             entry["pattern"], f"guardrail_allow[{idx}].pattern", source
         )
+        if pattern not in PATTERN_IDS:
+            raise PolicyError(
+                f"{source}: 'guardrail_allow'[{idx}].pattern unknown pattern id {pattern!r}"
+            )
         reason = _require_non_empty_str(
             entry["reason"], f"guardrail_allow[{idx}].reason", source
         )

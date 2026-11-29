@@ -246,6 +246,17 @@ class ParsePolicyTests(unittest.TestCase):
                 with self.assertRaises(PolicyError):
                     parse_policy(raw)
 
+    def test_rejects_unknown_guardrail_allow_pattern(self) -> None:
+        raw = {
+            **_minimal_payload(),
+            "guardrail_allow": [
+                {"path": "src/**", "pattern": "not-a-real-pattern", "reason": "test"}
+            ],
+        }
+        with self.assertRaises(PolicyError) as ctx:
+            parse_policy(raw)
+        self.assertIn("not-a-real-pattern", str(ctx.exception))
+
 
 class LoadPolicyTests(unittest.TestCase):
     def test_loads_from_repo_dir_and_explicit_file(self) -> None:

@@ -5,6 +5,17 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
+
+from ai_guard.core.globs import normalize_path
+
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+DIFF_COMMON_ARGS: tuple[str, ...] = (
+    "--no-color",
+    "--no-ext-diff",
+    "--no-renames",
+    "-U0",
+)
 
 
 class GitError(RuntimeError):
@@ -45,3 +56,43 @@ def find_repo_root(cwd: Path | None = None) -> Path:
     if not toplevel:
         raise GitError("Not a git repository")
     return Path(toplevel).resolve()
+
+
+def has_head(repo_root: Path) -> bool:
+    """Return True if the repository has a valid HEAD commit."""
+    result = run_git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_root, check=False)
+    return result.returncode == 0
+
+
+def git_diff(
+    repo_root: Path,
+    *,
+    mode: Literal["working", "staged", "range"],
+    diff_range: str | None = None,
+) -> str:
+    """Return unified diff text for working, staged, or range mode."""
+    if mode == "working":
+        base = "HEAD" if has_head(repo_root) else EMPTY_TREE_SHA
+        args = ["diff", *DIFF_COMMON_ARGS, base]
+    elif mode == "staged":
+        args = ["diff", "--cached", *DIFF_COMMON_ARGS]
+        if not has_head(repo_root):
+            args.append(EMPTY_TREE_SHA)
+    elif mode == "range":
+        if not diff_range:
+            raise ValueError("diff_range is required for range mode")
+        args = ["diff", *DIFF_COMMON_ARGS, diff_range]
+    else:
+        raise ValueError(f"Unknown diff mode: {mode!r}")
+
+    return run_git(args, cwd=repo_root).stdout
+
+
+def list_untracked_files(repo_root: Path) -> tuple[str, ...]:
+    """Return normalized repo-relative paths of untracked non-ignored files."""
+    result = run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo_root)
+    return tuple(
+        normalize_path(entry)
+        for entry in result.stdout.split("\0")
+        if entry
+    )

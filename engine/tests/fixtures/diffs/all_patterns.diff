@@ -1,0 +1,32 @@
+diff --git a/src/patterns.py b/src/patterns.py
+new file mode 100644
+index 0000000..1234567
+--- /dev/null
++++ b/src/patterns.py
+@@ -0,0 +1,13 @@
++a = 1  # noqa
++b = 2  # type: ignore[arg-type]
++c = 3  # pyright: ignore[reportGeneralTypeIssues]
++d = "TODO: fix later"
++e = "HACK: workaround"
++@pytest.mark.skip(reason="flaky")
++@pytest.mark.xfail
++pytest.skip("nope")
++pytest.xfail("nope")
++@unittest.skip("later")
++msg = "# noqa"
++ok1 = "# noqax"
++ok2 = "TODO without colon and type: ignore without hash"
+diff --git a/src/patterns.ts b/src/patterns.ts
+new file mode 100644
+index 0000000..7654321
+--- /dev/null
++++ b/src/patterns.ts
+@@ -0,0 +1,7 @@
++// eslint-disable-next-line
++// @ts-ignore
++// @ts-expect-error
++// biome-ignore lint/suspicious/noExplicitAny: ok
++it.skip("x", () => {});
++describe.only("y", () => {});
++const ok = "ts-ignore without at";
