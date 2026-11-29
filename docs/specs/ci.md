@@ -1,11 +1,11 @@
 ---
-status: DRAFT
+status: APPROVED
 tier: 2
 touch:
   - +engine/src/ai_guard/core/ci.py
   - engine/src/ai_guard/cli.py
   - +engine/tests/test_ci.py
-  - +template/.github/workflows/ai-guard.yml.jinja
+  - +template/{% if enable_ci %}.github{% endif %}/workflows/ai-guard.yml.jinja
   - +.github/workflows/engine-ci.yml
 ---
 
@@ -22,12 +22,13 @@ touch:
 ### 2.1 `ai-guard ci --base REF`
 
 1. Compatibility gate.
-2. `doctor --ci` checks (version, schema, adapter drift).
-3. `check --range REF...HEAD`:
+2. `doctor --ci` checks (version, schema, adapter drift). In S2, version and schema are already checked by step 1 and adapter drift is a no-op until S4 wires `doctor --ci` / `adapters sync --check`.
+3. `check --range`:
+   - When `REF` equals the empty-tree SHA `4b825dc642cb6eb9a060e54bf8d69288fbee4904`, pass two-dot `REF..HEAD` (three-dot `...` fails with exit 128 on tree objects); for normal commit refs use `REF...HEAD`.
    - Guardrail pattern findings → failure.
    - Protected-file changes → notice, not failure. The list is printed and, if `GITHUB_STEP_SUMMARY` is set, appended to it.
    - hooksPath and `.verify/` checks are skipped (not meaningful in CI).
-4. `verify --no-report`: all stack checks. Task gates are skipped (no task state in CI).
+4. Stack checks: `ai-guard ci` runs all stack checks directly without writing `REPORT.md` and without running `--working` guardrails, task gates, or `core.hooksPath` (step 3 already covers guardrails via `--range`, and CI does not set `core.hooksPath`).
 
 Exit 1 if any step fails.
 
@@ -77,14 +78,14 @@ Mark `ai-guard / ai-guard` as a required status check on `main`. This is a recom
 | Job | Matrix | Steps |
 | :--- | :--- | :--- |
 | `unit` | `windows-latest`, `ubuntu-latest` × Python 3.10, 3.13 | `env: PYTHONPATH: engine/src`; `python -m unittest discover -s engine/tests -t engine` (owned by engine-cli spec) |
-| `smoke` | `windows-latest`, `ubuntu-latest` | Install uv; `uv tool install -e ./engine`; `uv tool install copier`; `copier copy --trust --defaults --vcs-ref HEAD --data project_name=smoke . <tmp>/smoke`; in `smoke`: `ai-guard verify`, assert protected files are read-only, run a negative case (`# noqa` commit must fail) |
+| `smoke` | `windows-latest`, `ubuntu-latest` | Install uv; `uv tool install -e ./engine`; `uv tool install copier`; `copier copy --trust --defaults --vcs-ref HEAD --data project_name=smoke . <tmp>/smoke`; in `smoke`: `ai-guard verify`, assert protected files are read-only, configure local `git config user.name` and `git config user.email`, and run a negative case (`# noqa` commit must fail specifically on `[noqa]`) |
 
 `ubuntu-latest` stands in for real Linux machines and WSL. WSL-specific behavior (drvfs `/mnt/*`) is tested manually in S5.
 
 ## 3. Edge cases
 
 - Shallow clone → `fetch-depth: 0` is required for `REF...HEAD`.
-- First push of a new branch (`before` = zeros) → empty-tree base, so the whole tree is scanned.
+- First push of a new branch (`before` = zeros) → empty-tree base, so `ai-guard ci` uses two-dot `REF..HEAD` and scans the whole tree.
 - A force-push where `before` no longer exists → `check --range` fails with exit 3 `base not found`. Accepted; rerun on a PR.
 - The blueprint repo is private → installing the engine fails; documented as open item 4.
 

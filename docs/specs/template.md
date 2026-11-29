@@ -1,5 +1,5 @@
 ---
-status: DRAFT
+status: APPROVED
 tier: 2
 touch:
   - +copier.yml
@@ -22,11 +22,11 @@ touch:
 _min_copier_version: "9.5"
 _subdirectory: template
 _tasks:
-  - "git init"
+  - command: "git init"
+    when: "{{ _copier_operation == 'copy' }}"
   - "git config core.hooksPath .githooks"
   - command: "uv sync"
     when: "{{ 'python' in stacks }}"
-  - "ai-guard adapters sync"     # added in S4
   - command: "ai-guard lock"
     when: "{{ _copier_operation == 'copy' }}"
 
@@ -35,6 +35,7 @@ project_name:
 package_name:
   type: str
   default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
+  validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% endif %}"
 stacks:
   type: str
   multiselect: true
@@ -51,13 +52,14 @@ engine_series:
   help: Engine minor series. Renders the range in .blueprint.json and the tag in the CI workflow.
 engine_source:
   type: str
-  default: "git+https://github.com/OWNER/ai-dev-blueprint"
+  default: "git+https://github.com/goldenfroggy/AI-guard"
 enable_ci:
   type: bool
   default: true
 ```
 
 - `_tasks` need `copier copy --trust`.
+- `ai-guard adapters sync` is added to `_tasks` in S4 (omitted in S2 because `adapters sync` is not implemented yet).
 - `_tasks` also run on `copier update`, but `lock` runs on `copy` only (`_copier_operation`, Copier ≥ 9.5; confirm in S2). Update sequence: `ai-guard unlock` → `copier update` → `ai-guard verify` → commit → `ai-guard lock` (guardrails-lock §2.5).
 - The first commit after `copy` passes the protected check because the repo has no `HEAD` yet.
 - The rendered engine range is `>=<series>,<<series with minor + 1>`, for example `>=0.1,<0.2`.
@@ -69,6 +71,7 @@ template/
 ├── .blueprint.json.jinja
 ├── .gitattributes                  # "* text=auto eol=lf"
 ├── .gitignore.jinja                # .verify/ + per-stack ignores
+├── README.md.jinja                 # Setup, workflow overview, GitHub branch protection (ci.md §2.3)
 ├── AGENTS.md
 ├── .githooks/pre-commit            # "#!/bin/sh" + "exec ai-guard check --staged"
 ├── {% if enable_ci %}.github{% endif %}/workflows/ai-guard.yml.jinja
@@ -120,6 +123,7 @@ Front-matter `status: DRAFT`, `tier: 2`, `touch:` (task-workflow §2.2), followe
 
 `pyproject.toml.jinja`:
 
+- `requires-python = ">=3.10"` and `hatchling` build backend (`[tool.hatch.build.targets.wheel] packages = ["src/{{ package_name }}"]`) so `uv sync` installs the package for `pytest`, `pyright`, and `import-linter`.
 - Dev dependency group: `ruff`, `pyright`, `pytest`, `import-linter` (optional: `hypothesis`).
 - Ruff: `select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM"]` (`E722` + `BLE001` ban bare and blind `except`).
 - Pyright: `typeCheckingMode = "strict"`, `include = ["src", "tests"]`.
@@ -135,6 +139,7 @@ Front-matter `status: DRAFT`, `tier: 2`, `touch:` (task-workflow §2.2), followe
 - `enable_ci: false` → no workflow file; `.github/workflows/*` stays in `protected_files` (harmless).
 - `package_name` is not a valid Python identifier → Copier validator error.
 - Generation on Windows: `.gitattributes` keeps hooks with LF endings.
+- Windows authoring: `template/.githooks/pre-commit` must be tracked in git with mode `100755` (`git update-index --chmod=+x template/.githooks/pre-commit`) so POSIX/Linux git executes the hook instead of ignoring it.
 
 ## 4. File Touch Map
 

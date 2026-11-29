@@ -1,5 +1,5 @@
 ---
-status: DRAFT
+status: APPROVED
 tier: 2
 touch:
   - +engine/src/ai_guard/core/fingerprint.py
@@ -7,10 +7,15 @@ touch:
   - +engine/src/ai_guard/core/frontmatter.py
   - +engine/src/ai_guard/stacks/__init__.py
   - +engine/src/ai_guard/stacks/python.py
+  - engine/src/ai_guard/core/gitutil.py
+  - engine/src/ai_guard/core/policy.py
   - engine/src/ai_guard/cli.py
+  - +engine/tests/test_frontmatter.py
   - +engine/tests/test_fingerprint.py
   - +engine/tests/test_verify.py
   - +engine/tests/test_staged_pipeline.py
+  - engine/tests/test_policy.py
+  - engine/tests/test_cli.py
 ---
 
 # Spec: Verify, attestation and the pre-commit pipeline
@@ -52,7 +57,7 @@ Python stack, in order:
 | `pyright` | `uv run pyright` | No |
 | `pytest` | `uv run pytest -q` | No |
 
-- Stacks are enabled by `.blueprint.json` `stacks`. An unknown stack → exit 3. `uv` missing → exit 3 with a hint.
+- Stacks are enabled by `.blueprint.json` `stacks`. From S2, `policy.py` validates `stacks` against the stack registry at load time so an unknown stack name exits 3 (`PolicyError`, matching `engine-cli.md` §2.3). `uv` missing → exit 3 with a hint.
 - Checks run sequentially and stop at the first failure. The failing check prints its name and the last 40 lines of combined output.
 
 ### 2.3 `verify` pipeline
@@ -91,7 +96,7 @@ All checks passed.
 | ruff-lint | 0.4 |
 ```
 
-`task` is `none` and `tier` is `none` in idle.
+`task` is `none` and `tier` is `none` in idle. When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`.
 
 ### 2.5 `check --staged` (pre-commit pipeline)
 
@@ -110,6 +115,7 @@ All checks passed.
 
 - In idle, fast checks run on the working tree, not the staged snapshot. Accepted: CI is the authority.
 - In task mode, step 6 protects against a forged `REPORT.md`: the fingerprint can be copied, but the fast checks still run.
+- Stage phasing: step 4 (adapter drift) is a no-op hook in S2 and wired in S4; steps 5, 7, and 8 (task mode) are wired in S3; guardrail or `hooksPath` failures in steps 2–3 fail fast before running fast stack checks in step 6.
 
 ## 3. Edge cases
 
