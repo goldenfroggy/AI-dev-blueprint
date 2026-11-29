@@ -257,6 +257,14 @@ class ParsePolicyTests(unittest.TestCase):
             parse_policy(raw)
         self.assertIn("not-a-real-pattern", str(ctx.exception))
 
+    def test_validates_stacks_against_registry(self) -> None:
+        empty_stacks = parse_policy({**_minimal_payload(), "stacks": []})
+        self.assertEqual(empty_stacks.stacks, ())
+
+        with self.assertRaises(PolicyError) as ctx:
+            parse_policy({**_minimal_payload(), "stacks": ["rust"]})
+        self.assertIn("rust", str(ctx.exception))
+
 
 class LoadPolicyTests(unittest.TestCase):
     def test_loads_from_repo_dir_and_explicit_file(self) -> None:

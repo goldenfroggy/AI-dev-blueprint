@@ -1,0 +1,18 @@
+{%- set parts = engine_series.split('.') -%}
+{%- set next_minor = parts[0] ~ '.' ~ ((parts[1] | int) + 1) -%}
+{%- set protected = [".githooks/*", ".blueprint.json", ".gitattributes", ".gitignore", "AGENTS.md", "docs/prompts/*", ".github/workflows/*"] -%}
+{%- if 'python' in stacks -%}
+  {%- set protected = protected + ["pyproject.toml", ".importlinter"] -%}
+{%- endif -%}
+{
+  "schema_version": 1,
+  "engine": ">={{ engine_series }},<{{ next_minor }}",
+  "engine_source": {{ engine_source | tojson }},
+  "stacks": {{ stacks | tojson }},
+  "harnesses": {{ harnesses | tojson }},
+  "source_dirs": ["src/**", "tests/**"],
+  "protected_files": {{ protected | tojson }},
+  "guardrail_allow": [],
+  "deny_extra": [],
+  "tier1_max_lines": 30
+}

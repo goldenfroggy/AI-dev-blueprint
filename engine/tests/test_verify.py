@@ -1,0 +1,272 @@
+"""Unit and integration tests for ai_guard.stacks and ai_guard.core.verify."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from ai_guard.core.fingerprint import compute_tree_fingerprint
+from ai_guard.core.guardrails import Finding
+from ai_guard.core.policy import Policy, load_policy
+from ai_guard.core.state import TaskState, save_state
+from ai_guard.core.verify import (
+    ToolMissingError,
+    format_verify_result,
+    read_report,
+    report_path,
+    run_stack_checks,
+    run_verify,
+    write_report,
+)
+from ai_guard.stacks import STACK_REGISTRY, get_stack_checks
+from ai_guard.stacks.python import CHECKS as PYTHON_CHECKS
+
+
+def _run_git(root: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "core.quotePath=false", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return result.stdout
+
+
+def _init_repo(root: Path) -> None:
+    _run_git(root, "init")
+    _run_git(root, "config", "user.name", "Test User")
+    _run_git(root, "config", "user.email", "test@example.com")
+    _run_git(root, "config", "commit.gpgsign", "false")
+    _run_git(root, "config", "core.hooksPath", ".githooks")
+
+
+def _write_blueprint(root: Path, stacks: list[str] | None = None) -> Policy:
+    data = {
+        "schema_version": 1,
+        "engine": ">=0.1,<0.2",
+        "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+        "stacks": ["python"] if stacks is None else stacks,
+        "harnesses": ["antigravity", "claude"],
+        "protected_files": [".blueprint.json"],
+    }
+    (root / ".blueprint.json").write_text(json.dumps(data), encoding="utf-8")
+    return load_policy(root)
+
+
+class StackRegistryTests(unittest.TestCase):
+    def test_python_stack_order_and_fast_filter(self) -> None:
+        self.assertIn("python", STACK_REGISTRY)
+        all_checks = get_stack_checks(["python"])
+        self.assertEqual(
+            [c.name for c in all_checks],
+            ["ruff-lint", "ruff-format", "import-linter", "pyright", "pytest"],
+        )
+        self.assertEqual(list(all_checks), PYTHON_CHECKS)
+
+        fast_checks = get_stack_checks(["python"], fast_only=True)
+        self.assertEqual(
+            [c.name for c in fast_checks],
+            ["ruff-lint", "ruff-format", "import-linter"],
+        )
+        self.assertEqual(get_stack_checks([]), ())
+
+
+class StackRunnerTests(unittest.TestCase):
+    def test_stops_at_first_failure_and_keeps_last_40_lines(self) -> None:
+        calls: list[list[str]] = []
+        long_output = "\n".join(f"line-{idx}" for idx in range(1, 61))
+
+        def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+            cmd = list(argv)  # type: ignore[arg-type]
+            calls.append(cmd)
+            if len(calls) == 1:
+                return 0, "ok\n"
+            return 1, long_output
+
+        res = run_stack_checks(Path("."), ["python"], runner=fake_runner)
+        self.assertFalse(res.passed)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(res.failed)
+        assert res.failed is not None
+        self.assertEqual(res.failed.name, "ruff-format")
+        self.assertEqual(len(res.failed.output_tail), 40)
+        self.assertEqual(res.failed.output_tail[0], "line-21")
+        self.assertEqual(res.failed.output_tail[-1], "line-60")
+
+    def test_missing_uv_raises_tool_missing_error(self) -> None:
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("uv")):
+            with self.assertRaises(ToolMissingError) as ctx:
+                run_stack_checks(Path("."), ["python"])
+        self.assertIn("uv", str(ctx.exception))
+
+
+class ReportTests(unittest.TestCase):
+    def test_report_write_and_read_roundtrip_and_empty_stacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            policy = _write_blueprint(root, stacks=[])
+            (root / "src").mkdir()
+            (root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "initial")
+
+            res = run_verify(root, policy, engine_version="0.1.0")
+            self.assertTrue(res.passed)
+            self.assertTrue(res.report_written)
+
+            report = read_report(root)
+            fp = compute_tree_fingerprint(root)
+            self.assertEqual(report.engine, "0.1.0")
+            self.assertEqual(report.head, fp.head)
+            self.assertEqual(report.fingerprint, fp.fingerprint)
+            self.assertEqual(report.task, "none")
+            self.assertEqual(report.tier, "none")
+            self.assertEqual(report.checks, ())
+
+            raw = report_path(root).read_text(encoding="utf-8")
+            self.assertIn("\nchecks:\n---\n", raw)
+
+    def test_write_report_includes_check_timings_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stack_res = run_stack_checks(
+                root,
+                ["python"],
+                fast_only=True,
+                runner=lambda _argv, _cwd: (0, "ok"),
+            )
+            path = write_report(
+                root,
+                engine_version="0.1.0",
+                head="a" * 40,
+                fingerprint="b" * 64,
+                task="20261129-01-demo",
+                tier="2",
+                results=stack_res.results,
+                created="2026-11-29T18:00:00+07:00",
+            )
+            parsed = read_report(root)
+            self.assertEqual(parsed.checks, ("ruff-lint", "ruff-format", "import-linter"))
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("| ruff-lint |", text)
+            self.assertIn("| import-linter |", text)
+
+
+class VerifyPipelineTests(unittest.TestCase):
+    def test_verify_fast_and_no_report_options(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            policy = _write_blueprint(root, stacks=["python"])
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "initial")
+
+            ran: list[list[str]] = []
+
+            def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                ran.append(list(argv))  # type: ignore[arg-type]
+                return 0, "ok"
+
+            no_rep = run_verify(
+                root,
+                policy,
+                fast=True,
+                no_report=True,
+                runner=fake_runner,
+            )
+            self.assertTrue(no_rep.passed)
+            self.assertFalse(no_rep.report_written)
+            self.assertFalse(report_path(root).exists())
+            self.assertEqual(len(ran), 3)
+
+            with_rep = run_verify(
+                root,
+                policy,
+                fast=False,
+                no_report=False,
+                engine_version="0.1.0",
+                runner=fake_runner,
+            )
+            self.assertTrue(with_rep.passed)
+            self.assertTrue(with_rep.report_written)
+            self.assertTrue(report_path(root).is_file())
+            self.assertEqual(len(ran), 8)
+            self.assertEqual(len(read_report(root).checks), 5)
+
+    def test_failures_delete_stale_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            policy = _write_blueprint(root, stacks=["python"])
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "initial")
+
+            # Seed REPORT.md first.
+            ok_res = run_verify(
+                root, policy, engine_version="0.1.0", runner=lambda _a, _c: (0, "ok")
+            )
+            self.assertTrue(ok_res.passed)
+            self.assertTrue(report_path(root).is_file())
+
+            # 1) Stack check failure deletes REPORT.md.
+            def fail_pyright(argv: object, _cwd: Path) -> tuple[int, str]:
+                if "pyright" in list(argv):  # type: ignore[arg-type]
+                    return 1, "error: type mismatch\n"
+                return 0, "ok"
+
+            fail_res = run_verify(root, policy, runner=fail_pyright)
+            self.assertFalse(fail_res.passed)
+            self.assertFalse(fail_res.report_written)
+            self.assertFalse(report_path(root).exists())
+            formatted = format_verify_result(fail_res)
+            self.assertIn("pyright", formatted)
+            self.assertIn("error: type mismatch", formatted)
+
+            # Re-seed REPORT.md.
+            run_verify(root, policy, runner=lambda _a, _c: (0, "ok"))
+            self.assertTrue(report_path(root).is_file())
+
+            # 2) Task gate failure deletes REPORT.md before stack checks run.
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=2))
+            gate_called: list[str] = []
+
+            def failing_gate(_r: Path, _p: Policy, state: TaskState) -> list[Finding]:
+                gate_called.append(state.phase)
+                return [Finding(rule="spec-gate", message="out-of-scope: x.py", path="x.py")]
+
+            runner_called = False
+
+            def spy_runner(_a: object, _c: Path) -> tuple[int, str]:
+                nonlocal runner_called
+                runner_called = True
+                return 0, ""
+
+            gate_res = run_verify(
+                root, policy, task_gate=failing_gate, runner=spy_runner
+            )
+            self.assertFalse(gate_res.passed)
+            self.assertEqual(gate_called, ["execute"])
+            self.assertFalse(runner_called)
+            self.assertFalse(report_path(root).exists())
+
+            # 3) Guardrail failure deletes REPORT.md.
+            save_state(root, TaskState())
+            run_verify(root, policy, runner=lambda _a, _c: (0, "ok"))
+            self.assertTrue(report_path(root).is_file())
+            (root / "src" / "app.py").write_text("x = 1  # noqa\n", encoding="utf-8")
+            guard_res = run_verify(root, policy, runner=lambda _a, _c: (0, "ok"))
+            self.assertFalse(guard_res.passed)
+            self.assertFalse(report_path(root).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

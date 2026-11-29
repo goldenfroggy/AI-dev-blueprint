@@ -1,0 +1,37 @@
+_min_copier_version: "9.5"
+_subdirectory: template
+_tasks:
+  - command: "git init"
+    when: "{{ _copier_operation == 'copy' }}"
+  - "git config core.hooksPath .githooks"
+  - command: "uv sync"
+    when: "{{ 'python' in stacks }}"
+  - command: "ai-guard lock"
+    when: "{{ _copier_operation == 'copy' }}"
+
+project_name:
+  type: str
+package_name:
+  type: str
+  default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
+  validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% endif %}"
+stacks:
+  type: str
+  multiselect: true
+  choices: [python]
+  default: [python]
+harnesses:
+  type: str
+  multiselect: true
+  choices: [antigravity, claude]
+  default: [antigravity, claude]
+engine_series:
+  type: str
+  default: "0.1"
+  help: Engine minor series. Renders the range in .blueprint.json and the tag in the CI workflow.
+engine_source:
+  type: str
+  default: "git+https://github.com/goldenfroggy/AI-guard"
+enable_ci:
+  type: bool
+  default: true

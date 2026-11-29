@@ -1,0 +1,11 @@
+[importlinter]
+root_package = {{ package_name }}
+
+[importlinter:contract:core-isolation]
+name = Core must not import infra or ui
+type = forbidden
+source_modules =
+    {{ package_name }}.core
+forbidden_modules =
+    {{ package_name }}.infra
+    {{ package_name }}.ui

@@ -181,6 +181,11 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
         data["engine_source"], "engine_source", source
     )
     stacks = _require_str_list(data["stacks"], "stacks", source)
+    from ai_guard.stacks import KNOWN_STACKS
+
+    for stack in stacks:
+        if stack not in KNOWN_STACKS:
+            raise PolicyError(f"{source}: 'stacks' contains unknown stack {stack!r}")
     harnesses = _require_str_list(data["harnesses"], "harnesses", source)
 
     source_dirs = (

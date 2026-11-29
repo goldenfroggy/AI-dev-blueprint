@@ -22,3 +22,55 @@ jobs:
         env:
           PYTHONPATH: engine/src
         run: python -m unittest discover -s engine/tests -t engine -v
+
+  smoke:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: Install engine and copier
+        shell: bash
+        run: |
+          uv tool install -e ./engine
+          uv tool install copier
+          uv tool dir --bin >> "$GITHUB_PATH"
+      - name: Copy template and run S2 smoke checks
+        shell: bash
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP}/smoke"
+          copier copy --trust --defaults --vcs-ref HEAD --data project_name=smoke . "$SMOKE_DIR"
+          cd "$SMOKE_DIR"
+          hooks_path="$(git config --get core.hooksPath)"
+          test "$hooks_path" = ".githooks"
+          ai-guard verify
+          test -f .verify/REPORT.md
+          uv run python -c "import os, stat; p = 'pyproject.toml'; m = stat.S_IMODE(os.stat(p).st_mode); assert (not (m & stat.S_IWRITE)) if os.name == 'nt' else (not (m & 0o222)), oct(m)"
+          git config user.name "Smoke CI"
+          git config user.email "smoke@example.com"
+          git config commit.gpgsign false
+          git add -A
+          git commit -m "initial commit"
+          ai-guard ci --base 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          printf '\nx = 1  # noqa\n' >> src/smoke/__init__.py
+          git add src/smoke/__init__.py
+          set +e
+          commit_out="$(git commit -m "bad noqa" 2>&1)"
+          commit_rc=$?
+          set -e
+          echo "$commit_out"
+          test "$commit_rc" -ne 0
+          printf '%s\n' "$commit_out" | grep -F "[noqa]"
+          git commit --no-verify -m "bypassed noqa"
+          set +e
+          ci_out="$(ai-guard ci --base HEAD~1 2>&1)"
+          ci_rc=$?
+          set -e
+          echo "$ci_out"
+          test "$ci_rc" -ne 0
+          printf '%s\n' "$ci_out" | grep -F "[noqa]"

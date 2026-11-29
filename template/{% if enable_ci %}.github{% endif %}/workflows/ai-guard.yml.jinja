@@ -1,0 +1,29 @@
+name: ai-guard
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  ai-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - run: uv tool install "{{ engine_source }}@engine-v{{ engine_series }}#subdirectory=engine"
+{%- if 'python' in stacks %}
+      - run: uv sync
+{%- endif %}
+      - name: Resolve base
+        id: base
+        shell: bash
+        run: |
+          if [ "${{ '{{' }} github.event_name {{ '}}' }}" = "pull_request" ]; then
+            echo "ref=origin/${{ '{{' }} github.base_ref {{ '}}' }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ '{{' }} github.event.before {{ '}}' }}" != "0000000000000000000000000000000000000000" ]; then
+            echo "ref=${{ '{{' }} github.event.before {{ '}}' }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=4b825dc642cb6eb9a060e54bf8d69288fbee4904" >> "$GITHUB_OUTPUT"
+          fi
+      - run: ai-guard ci --base "${{ '{{' }} steps.base.outputs.ref {{ '}}' }}"

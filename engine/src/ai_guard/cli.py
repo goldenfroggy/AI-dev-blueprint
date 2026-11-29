@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ai_guard import __version__
+from ai_guard.core.ci import format_ci_result, run_ci
 from ai_guard.core.gitutil import GitError, find_repo_root
 from ai_guard.core.guardrails import (
     DiffMode,
@@ -25,6 +26,13 @@ from ai_guard.core.lock import (
 )
 from ai_guard.core.policy import Policy, PolicyError, load_policy
 from ai_guard.core.state import StateError
+from ai_guard.core.verify import (
+    ToolMissingError,
+    format_staged_result,
+    format_verify_result,
+    run_staged_pipeline,
+    run_verify,
+)
 from ai_guard.core.version import satisfies
 
 EXIT_OK = 0
@@ -146,12 +154,11 @@ def _dispatch(
 ) -> int:
     if args.command == "check":
         assert repo_root is not None and policy is not None
-        if args.working:
-            mode: DiffMode = "working"
-        elif args.staged:
-            mode = "staged"
-        else:
-            mode = "range"
+        if args.staged:
+            staged_res = run_staged_pipeline(repo_root, policy)
+            print(format_staged_result(staged_res))
+            return EXIT_OK if staged_res.passed else EXIT_FAIL
+        mode: DiffMode = "working" if args.working else "range"
         findings = check_repo(
             repo_root,
             policy,
@@ -160,6 +167,24 @@ def _dispatch(
         )
         print(format_findings(findings))
         return EXIT_FAIL if has_blocking_findings(findings) else EXIT_OK
+
+    if args.command == "verify":
+        assert repo_root is not None and policy is not None
+        verify_res = run_verify(
+            repo_root,
+            policy,
+            fast=args.fast,
+            no_report=args.no_report,
+            engine_version=__version__,
+        )
+        print(format_verify_result(verify_res))
+        return EXIT_OK if verify_res.passed else EXIT_FAIL
+
+    if args.command == "ci":
+        assert repo_root is not None and policy is not None
+        ci_res = run_ci(repo_root, policy, base=args.base)
+        print(format_ci_result(ci_res))
+        return EXIT_OK if ci_res.passed else EXIT_FAIL
 
     if args.command == "lock":
         assert repo_root is not None and policy is not None
@@ -214,7 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             repo_root, policy = None, None
         return _dispatch(args, repo_root, policy)
-    except (GitError, PolicyError, CompatibilityError, StateError) as exc:
+    except (GitError, PolicyError, CompatibilityError, StateError, ToolMissingError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
     except Exception as exc:

@@ -142,8 +142,6 @@ class CliSkeletonTests(unittest.TestCase):
         self,
     ) -> None:
         commands = [
-            ["verify", "--fast", "--no-report"],
-            ["ci", "--base", "main"],
             ["task", "start", "docs/specs/a.md", "--executor", "openai/gpt"],
             ["task", "start", "--micro"],
             ["task", "review"],
@@ -173,7 +171,7 @@ class CliSkeletonTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            _write_blueprint(root)
+            _write_blueprint(root, {"stacks": []})
             (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
             try:
                 for argv in (
@@ -181,6 +179,7 @@ class CliSkeletonTests(unittest.TestCase):
                     ["status"],
                     ["check", "--working"],
                     ["check", "--staged"],
+                    ["verify"],
                     ["unlock"],
                 ):
                     with self.subTest(argv=argv):
@@ -191,6 +190,38 @@ class CliSkeletonTests(unittest.TestCase):
                 for p in (root / ".blueprint.json", root / "pyproject.toml"):
                     if p.exists():
                         os.chmod(p, 0o644)
+
+    def test_verify_cli_passes_fails_and_handles_missing_uv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            subprocess.run(
+                ["git", "config", "core.hooksPath", ".githooks"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            _write_blueprint(root, {"protected_files": [], "stacks": ["python"]})
+
+            with mock.patch("ai_guard.core.verify._default_runner", return_value=(0, "ok")):
+                code, stdout, _stderr = _run_in_dir(root, ["verify"])
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertIn("REPORT.md written", stdout)
+            self.assertTrue((root / ".verify" / "REPORT.md").is_file())
+
+            with mock.patch(
+                "ai_guard.core.verify._default_runner", return_value=(1, "ruff error\n")
+            ):
+                code, stdout, _stderr = _run_in_dir(root, ["verify"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("ruff-lint", stdout)
+            self.assertFalse((root / ".verify" / "REPORT.md").exists())
+
+            with mock.patch("subprocess.run", side_effect=FileNotFoundError("uv")):
+                code, _stdout, stderr = _run_in_dir(root, ["verify"])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("uv", stderr)
 
     def test_compatibility_gate_failure_returns_three_with_install_hint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

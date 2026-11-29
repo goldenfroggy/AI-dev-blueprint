@@ -1,0 +1,419 @@
+"""Stack check execution, REPORT.md attestation, verify, and staged pipelines."""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from ai_guard import __version__
+from ai_guard.core.fingerprint import compute_tree_fingerprint
+from ai_guard.core.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
+from ai_guard.core.guardrails import (
+    Finding,
+    check_repo,
+    format_findings,
+    has_blocking_findings,
+)
+from ai_guard.core.policy import Policy
+from ai_guard.core.state import TaskState, load_state
+from ai_guard.stacks import Check, get_stack_checks
+
+REPORT_REL_PATH = Path(".verify") / "REPORT.md"
+_OUTPUT_TAIL_LINES = 40
+
+CommandRunner = Callable[[Sequence[str], Path], tuple[int, str]]
+TaskGateFn = Callable[[Path, Policy, TaskState], Sequence[Finding]]
+AdapterDriftFn = Callable[[Path, Policy], Sequence[Finding]]
+
+
+class ToolMissingError(RuntimeError):
+    """Raised when a required verification tool (e.g. uv) is not installed."""
+
+
+@dataclass(frozen=True, slots=True)
+class CheckRunResult:
+    """Execution outcome for a single stack check."""
+
+    name: str
+    argv: tuple[str, ...]
+    returncode: int
+    seconds: float
+    output_tail: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StackRunResult:
+    """Aggregated outcome for sequential stack checks."""
+
+    passed: bool
+    results: tuple[CheckRunResult, ...]
+    failed: CheckRunResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReportData:
+    """Parsed front-matter fields from .verify/REPORT.md."""
+
+    engine: str
+    created: str
+    head: str
+    fingerprint: str
+    task: str
+    tier: str
+    checks: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    """Combined outcome of the ai-guard verify pipeline."""
+
+    passed: bool
+    guardrail_findings: tuple[Finding, ...]
+    task_findings: tuple[Finding, ...]
+    stack_result: StackRunResult | None
+    report_written: bool
+    report_path: Path | None
+    fingerprint: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StagedPipelineResult:
+    """Combined outcome of the ai-guard check --staged pipeline."""
+
+    passed: bool
+    findings: tuple[Finding, ...]
+    stack_result: StackRunResult | None
+
+
+def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
+    cmd = list(argv)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        tool = cmd[0] if cmd else "<command>"
+        if tool == "uv":
+            raise ToolMissingError(
+                "uv not found on PATH; install uv (https://docs.astral.sh/uv/) to run stack checks"
+            ) from exc
+        raise ToolMissingError(f"Required tool {tool!r} not found on PATH") from exc
+    except OSError as exc:
+        tool = cmd[0] if cmd else "<command>"
+        raise ToolMissingError(f"Failed to execute {tool!r}: {exc}") from exc
+    return proc.returncode, proc.stdout
+
+
+def _tail_lines(output: str, limit: int = _OUTPUT_TAIL_LINES) -> tuple[str, ...]:
+    lines = output.splitlines()
+    if len(lines) <= limit:
+        return tuple(lines)
+    return tuple(lines[-limit:])
+
+
+def run_stack_checks(
+    repo_root: Path,
+    stacks: Sequence[str],
+    *,
+    fast_only: bool = False,
+    runner: CommandRunner | None = None,
+) -> StackRunResult:
+    """Run stack checks sequentially, stopping at the first failure."""
+    checks: tuple[Check, ...] = get_stack_checks(stacks, fast_only=fast_only)
+    exec_fn = _default_runner if runner is None else runner
+    results: list[CheckRunResult] = []
+
+    for check in checks:
+        start = time.monotonic()
+        returncode, output = exec_fn(check.argv, repo_root)
+        elapsed = time.monotonic() - start
+        entry = CheckRunResult(
+            name=check.name,
+            argv=tuple(check.argv),
+            returncode=returncode,
+            seconds=elapsed,
+            output_tail=_tail_lines(output),
+        )
+        results.append(entry)
+        if returncode != 0:
+            return StackRunResult(
+                passed=False,
+                results=tuple(results),
+                failed=entry,
+            )
+
+    return StackRunResult(passed=True, results=tuple(results), failed=None)
+
+
+def report_path(repo_root: Path) -> Path:
+    """Return the path to .verify/REPORT.md inside repo_root."""
+    return repo_root / REPORT_REL_PATH
+
+
+def delete_report(repo_root: Path) -> bool:
+    """Delete .verify/REPORT.md if it exists; return True if removed."""
+    target = report_path(repo_root)
+    if target.is_file():
+        target.unlink()
+        return True
+    return False
+
+
+def write_report(
+    repo_root: Path,
+    *,
+    engine_version: str,
+    head: str,
+    fingerprint: str,
+    task: str,
+    tier: str,
+    results: Sequence[CheckRunResult],
+    created: str | None = None,
+) -> Path:
+    """Write .verify/REPORT.md with front-matter and timing summary."""
+    timestamp = (
+        created
+        if created is not None
+        else datetime.now().astimezone().isoformat(timespec="seconds")
+    )
+    target = report_path(repo_root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    header = dump_frontmatter(
+        {
+            "engine": engine_version,
+            "created": timestamp,
+            "head": head,
+            "fingerprint": fingerprint,
+            "task": task,
+            "tier": tier,
+            "checks": [item.name for item in results],
+        }
+    )
+
+    body_lines = [
+        "# Verify report",
+        "",
+        "All checks passed.",
+        "",
+        "| check | seconds |",
+        "| :--- | ---: |",
+    ]
+    for item in results:
+        body_lines.append(f"| {item.name} | {item.seconds:.1f} |")
+    body = "\n".join(body_lines) + "\n"
+
+    with target.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(header + body)
+    return target
+
+
+def read_report(repo_root: Path) -> ReportData:
+    """Read and validate .verify/REPORT.md front-matter."""
+    target = report_path(repo_root)
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FrontmatterError(f"Unable to read {target}: {exc}") from exc
+
+    data, _body = parse_frontmatter(raw)
+    required_str = ("engine", "created", "head", "fingerprint", "task", "tier")
+    for key in required_str:
+        val = data.get(key)
+        if not isinstance(val, str) or not val:
+            raise FrontmatterError(f"{target}: missing or invalid string key {key!r}")
+
+    checks_val = data.get("checks")
+    if not isinstance(checks_val, list):
+        raise FrontmatterError(f"{target}: missing or invalid list key 'checks'")
+
+    return ReportData(
+        engine=str(data["engine"]),
+        created=str(data["created"]),
+        head=str(data["head"]),
+        fingerprint=str(data["fingerprint"]),
+        task=str(data["task"]),
+        tier=str(data["tier"]),
+        checks=tuple(checks_val),
+    )
+
+
+def run_verify(
+    repo_root: Path,
+    policy: Policy,
+    *,
+    fast: bool = False,
+    no_report: bool = False,
+    engine_version: str = __version__,
+    task_gate: TaskGateFn | None = None,
+    runner: CommandRunner | None = None,
+) -> VerifyResult:
+    """Run guardrails, optional task gates, stack checks, and write REPORT.md."""
+    guardrail_findings = check_repo(repo_root, policy, mode="working")
+    if has_blocking_findings(guardrail_findings):
+        delete_report(repo_root)
+        return VerifyResult(
+            passed=False,
+            guardrail_findings=guardrail_findings,
+            task_findings=(),
+            stack_result=None,
+            report_written=False,
+            report_path=None,
+            fingerprint=None,
+        )
+
+    state = load_state(repo_root)
+    task_findings: tuple[Finding, ...] = ()
+    if state.phase != "idle" and task_gate is not None:
+        task_findings = tuple(task_gate(repo_root, policy, state))
+        if has_blocking_findings(task_findings):
+            delete_report(repo_root)
+            return VerifyResult(
+                passed=False,
+                guardrail_findings=guardrail_findings,
+                task_findings=task_findings,
+                stack_result=None,
+                report_written=False,
+                report_path=None,
+                fingerprint=None,
+            )
+
+    try:
+        stack_result = run_stack_checks(
+            repo_root,
+            policy.stacks,
+            fast_only=fast,
+            runner=runner,
+        )
+    except ToolMissingError:
+        delete_report(repo_root)
+        raise
+
+    if not stack_result.passed:
+        delete_report(repo_root)
+        return VerifyResult(
+            passed=False,
+            guardrail_findings=guardrail_findings,
+            task_findings=task_findings,
+            stack_result=stack_result,
+            report_written=False,
+            report_path=None,
+            fingerprint=None,
+        )
+
+    if no_report:
+        return VerifyResult(
+            passed=True,
+            guardrail_findings=guardrail_findings,
+            task_findings=task_findings,
+            stack_result=stack_result,
+            report_written=False,
+            report_path=None,
+            fingerprint=None,
+        )
+
+    fp = compute_tree_fingerprint(repo_root)
+    written = write_report(
+        repo_root,
+        engine_version=engine_version,
+        head=fp.head,
+        fingerprint=fp.fingerprint,
+        task=state.task_id if state.task_id is not None else "none",
+        tier=str(state.tier) if state.tier is not None else "none",
+        results=stack_result.results,
+    )
+    return VerifyResult(
+        passed=True,
+        guardrail_findings=guardrail_findings,
+        task_findings=task_findings,
+        stack_result=stack_result,
+        report_written=True,
+        report_path=written,
+        fingerprint=fp.fingerprint,
+    )
+
+
+def format_stack_failure(failed: CheckRunResult) -> str:
+    """Format the failing stack check name and trailing output lines."""
+    lines = [f"check failed: {failed.name} (exit {failed.returncode})"]
+    lines.extend(failed.output_tail)
+    return "\n".join(lines)
+
+
+def format_verify_result(result: VerifyResult) -> str:
+    """Format VerifyResult for CLI output."""
+    sections: list[str] = []
+    if result.guardrail_findings:
+        sections.append(format_findings(result.guardrail_findings))
+    if result.task_findings:
+        sections.append(format_findings(result.task_findings))
+    if result.stack_result is not None and result.stack_result.failed is not None:
+        sections.append(format_stack_failure(result.stack_result.failed))
+    if result.passed:
+        count = len(result.stack_result.results) if result.stack_result is not None else 0
+        report_note = " (REPORT.md written)" if result.report_written else ""
+        sections.append(f"verify passed: {count} check(s){report_note}")
+    return "\n".join(sections)
+
+
+def run_staged_pipeline(
+    repo_root: Path,
+    policy: Policy,
+    *,
+    adapter_drift_check: AdapterDriftFn | None = None,
+    runner: CommandRunner | None = None,
+) -> StagedPipelineResult:
+    """Run the pre-commit pipeline in idle mode: guardrails, drift hook, fast checks."""
+    guardrail_findings = check_repo(repo_root, policy, mode="staged")
+    if has_blocking_findings(guardrail_findings):
+        return StagedPipelineResult(
+            passed=False,
+            findings=guardrail_findings,
+            stack_result=None,
+        )
+
+    combined_findings: tuple[Finding, ...] = guardrail_findings
+    if adapter_drift_check is not None:
+        drift_findings = tuple(adapter_drift_check(repo_root, policy))
+        if drift_findings:
+            combined_findings = (*guardrail_findings, *drift_findings)
+        if has_blocking_findings(combined_findings):
+            return StagedPipelineResult(
+                passed=False,
+                findings=combined_findings,
+                stack_result=None,
+            )
+
+    stack_result = run_stack_checks(
+        repo_root,
+        policy.stacks,
+        fast_only=True,
+        runner=runner,
+    )
+    return StagedPipelineResult(
+        passed=stack_result.passed,
+        findings=combined_findings,
+        stack_result=stack_result,
+    )
+
+
+def format_staged_result(result: StagedPipelineResult) -> str:
+    """Format StagedPipelineResult for CLI output."""
+    if result.stack_result is not None and result.stack_result.failed is not None:
+        parts = []
+        if result.findings:
+            parts.append(format_findings(result.findings))
+        parts.append(format_stack_failure(result.stack_result.failed))
+        return "\n".join(parts)
+    return format_findings(result.findings)
