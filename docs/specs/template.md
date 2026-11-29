@@ -1,0 +1,156 @@
+---
+status: DRAFT
+tier: 2
+touch:
+  - +copier.yml
+  - +template/**
+---
+
+# Spec: Copier template and Python preset
+
+## 1. Scope / Out of scope
+
+**In scope:** `copier.yml` questions and tasks; the rendered file set; outlines for `AGENTS.md`, prompts and the spec template; the Python preset; smoke files so that `verify` is green right after generation.
+
+**Out of scope:** Adapter-generated files (produced by `ai-guard adapters sync`, see adapters spec); the TypeScript and media presets (S6); the CI workflow content (ci spec).
+
+## 2. Data contracts
+
+### 2.1 `copier.yml`
+
+```yaml
+_min_copier_version: "9.5"
+_subdirectory: template
+_tasks:
+  - "git init"
+  - "git config core.hooksPath .githooks"
+  - command: "uv sync"
+    when: "{{ 'python' in stacks }}"
+  - "ai-guard adapters sync"     # added in S4
+  - command: "ai-guard lock"
+    when: "{{ _copier_operation == 'copy' }}"
+
+project_name:
+  type: str
+package_name:
+  type: str
+  default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
+stacks:
+  type: str
+  multiselect: true
+  choices: [python]
+  default: [python]
+harnesses:
+  type: str
+  multiselect: true
+  choices: [antigravity, claude]
+  default: [antigravity, claude]
+engine_series:
+  type: str
+  default: "0.1"
+  help: Engine minor series. Renders the range in .blueprint.json and the tag in the CI workflow.
+engine_source:
+  type: str
+  default: "git+https://github.com/OWNER/ai-dev-blueprint"
+enable_ci:
+  type: bool
+  default: true
+```
+
+- `_tasks` need `copier copy --trust`.
+- `_tasks` also run on `copier update`, but `lock` runs on `copy` only (`_copier_operation`, Copier ≥ 9.5; confirm in S2). Update sequence: `ai-guard unlock` → `copier update` → `ai-guard verify` → commit → `ai-guard lock` (guardrails-lock §2.5).
+- The first commit after `copy` passes the protected check because the repo has no `HEAD` yet.
+- The rendered engine range is `>=<series>,<<series with minor + 1>`, for example `>=0.1,<0.2`.
+
+### 2.2 Rendered file set
+
+```text
+template/
+├── .blueprint.json.jinja
+├── .gitattributes                  # "* text=auto eol=lf"
+├── .gitignore.jinja                # .verify/ + per-stack ignores
+├── AGENTS.md
+├── .githooks/pre-commit            # "#!/bin/sh" + "exec ai-guard check --staged"
+├── {% if enable_ci %}.github{% endif %}/workflows/ai-guard.yml.jinja
+├── docs/
+│   ├── ARCHITECTURE.md             # Module map and forbidden cross-imports (filled at kickoff)
+│   ├── FEATURE_MAP.md
+│   ├── specs/_TEMPLATE.md
+│   └── prompts/
+│       ├── 00-kickoff.md
+│       ├── 01-interview.md
+│       └── 02-review.md
+├── {% if 'python' in stacks %}pyproject.toml{% endif %}.jinja
+├── {% if 'python' in stacks %}.importlinter{% endif %}.jinja
+├── {% if 'python' in stacks %}src{% endif %}/{{ package_name }}/
+│   ├── __init__.py
+│   ├── core/__init__.py
+│   ├── infra/__init__.py
+│   └── ui/__init__.py
+└── {% if 'python' in stacks %}tests{% endif %}/test_smoke.py
+```
+
+Windows: Git for Windows runs `.githooks/pre-commit` through its bundled `sh`. `ai-guard` must be on PATH (the uv tool bin directory).
+
+### 2.3 `AGENTS.md` outline (< 120 lines, English)
+
+1. Roles: `[Planner]`, `[Executor]`, `[Reviewer]` and their inputs and outputs.
+2. Tiers: Tier 1 (micro, ≤ `tier1_max_lines`) versus Tier 2 (Spec). When code may be written: only in the execute phase.
+3. Phase commands and who runs them (human-only: `task start`, `task done`, `unlock`, `git commit`, `git push`).
+4. Executor loop: TDD → `ai-guard verify` → at most 3 self-fix attempts → otherwise stop and report.
+5. Safety valves: Stop-on-Ambiguity; Config Immutability (protected files, permissions, tests, commits).
+6. Reviewer protocol: fresh context, read only `.verify/REVIEW_BUNDLE.md`, write `.verify/REVIEW.md`.
+7. Pointers: `docs/ARCHITECTURE.md`, `docs/specs/`, `docs/prompts/`.
+
+The guardrail pattern list is **not** repeated in `AGENTS.md`; the engine enforces it.
+
+### 2.4 Prompts outline
+
+| File | Role | Output |
+| :--- | :--- | :--- |
+| `00-kickoff.md` | `[Planner]` | Fill `docs/ARCHITECTURE.md`; propose `.importlinter` boundaries (the human unlocks to apply) |
+| `01-interview.md` | `[Planner]` | Reverse interview, then `docs/specs/<feature>.md` with `status: DRAFT` and a complete `touch` list |
+| `02-review.md` | `[Reviewer]` | Checklist (spec conformance, test quality, scope, edge cases, evidence) and the `REVIEW.md` format |
+
+### 2.5 `docs/specs/_TEMPLATE.md`
+
+Front-matter `status: DRAFT`, `tier: 2`, `touch:` (task-workflow §2.2), followed by the 6 mandatory sections.
+
+### 2.6 Python preset
+
+`pyproject.toml.jinja`:
+
+- Dev dependency group: `ruff`, `pyright`, `pytest`, `import-linter` (optional: `hypothesis`).
+- Ruff: `select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM"]` (`E722` + `BLE001` ban bare and blind `except`).
+- Pyright: `typeCheckingMode = "strict"`, `include = ["src", "tests"]`.
+- Pytest: `testpaths = ["tests"]`, `addopts = "-q --strict-markers"`.
+
+`.importlinter.jinja`: a `forbidden` contract. Source `{{ package_name }}.core`; forbidden modules `{{ package_name }}.infra` and `{{ package_name }}.ui`.
+
+`tests/test_smoke.py`: imports the package and asserts a trivial property, so `pytest` and `pyright` pass on a fresh project.
+
+## 3. Edge cases
+
+- `harnesses` empty → only the floor applies (`generic`).
+- `enable_ci: false` → no workflow file; `.github/workflows/*` stays in `protected_files` (harmless).
+- `package_name` is not a valid Python identifier → Copier validator error.
+- Generation on Windows: `.gitattributes` keeps hooks with LF endings.
+
+## 4. File Touch Map
+
+See front-matter `touch`.
+
+## 5. Acceptance criteria
+
+- **Given** `copier copy --trust --defaults --data project_name=demo <blueprint> demo`, **then** in `demo`: `git config core.hooksPath` = `.githooks`; protected files are read-only; `ai-guard verify` is green and writes `REPORT.md`.
+- `AGENTS.md` has fewer than 120 lines.
+- Asking a harness *"What is the workflow for a Tier 2 feature and when are you allowed to write code?"* returns an answer consistent with `AGENTS.md`.
+- **Given** `stacks` without `python`, **then** no Python files are rendered.
+
+## 6. Atomic TDD steps
+
+1. `copier.yml` + minimal template; the smoke job renders it in `engine-ci`.
+2. `.blueprint.json.jinja` validated by `ai-guard` policy loading.
+3. Python preset + smoke files; `verify` green in the smoke job.
+4. `AGENTS.md`, prompts and the spec template (manual review against §2.3–§2.5).
+5. `_tasks` including `lock`; assert read-only in the smoke job.

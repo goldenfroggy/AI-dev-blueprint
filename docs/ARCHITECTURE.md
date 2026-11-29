@@ -1,0 +1,229 @@
+# ai-dev-blueprint — Architecture (v3)
+
+> Supersedes [the v2 plan](archive/ai_dev_blueprint_implementation_plan_v2.md).
+> Roadmap: [PLAN.md](PLAN.md). Decisions: [adr/](adr/). Component specs: [specs/](specs/).
+
+## 1. Purpose
+
+`ai-dev-blueprint` equips every new project with deterministic, zero-token quality guardrails that hold regardless of which AI model, which provider, or which agent harness edits the code.
+
+It is a hybrid monorepo:
+
+- `engine/` — the `ai-guard` CLI. Installed globally, outside every target workspace.
+- `template/` — a thin Copier template that renders declarative project configuration.
+
+## 2. Invariants
+
+1. **Model, provider and harness agnostic.** Rules target roles (`[Planner]`, `[Executor]`, `[Reviewer]`), never models. Harness-specific code lives only in `engine/src/ai_guard/adapters/`.
+2. **Referee outside the workspace.** Enforcement logic lives in the engine and in CI, not in files the agent edits.
+3. **Floor over ceiling.** Correctness is decided by the harness-independent floor (pre-commit + CI). Harness hooks only give earlier, cheaper feedback.
+4. **Shift-left to local (0 tokens).** Mechanical violations are blocked locally before Reviewer tokens or human attention are spent.
+5. **Human in the loop.** The human approves Specs, starts and finishes tasks, unlocks config, commits and pushes.
+6. **Cross-platform.** Windows (PowerShell, Git Bash), native Linux, and WSL (ext4 and `/mnt/*`). The engine runtime uses Python 3.10+ stdlib only. macOS is not tested.
+7. **Versioned, zero-friction upgrades.** Patch releases inside a project's compatible engine range apply without `copier update`. An engine outside the range fails loudly.
+
+## 3. Threat model
+
+**Defended:** an agent that is cooperative but unreliable. It drifts from instructions in long contexts, takes shortcuts (skipped tests, lint suppressions), edits out of scope, or touches config to make checks pass. The agent runs as the same OS user as the human.
+
+**Not defended:** a deliberately adversarial agent with unrestricted shell access where the human approves every prompt, or a human bypassing their own guardrails.
+
+Consequences:
+
+- The OS read-only lock is a speed bump, not a security boundary. The same user can undo it, and root ignores it.
+- Local attestation files are not signed, because any key would be readable by the agent. Pre-commit re-runs the fast checks; CI re-runs everything.
+
+## 4. System context
+
+```mermaid
+flowchart LR
+    subgraph Harnesses
+        AG["Antigravity"]
+        CC["Claude Code"]
+        OT["Harness without hooks"]
+    end
+    subgraph Engine["ai-guard (global install)"]
+        AD["adapters/"]
+        CORE["core/"]
+        ST["stacks/"]
+    end
+    subgraph Project["Target project (Copier-rendered)"]
+        CFG[".blueprint.json"]
+        GEN["Generated bridges and hook configs"]
+        SPEC["docs/specs/*.md"]
+        GH[".githooks/pre-commit"]
+        WF[".github/workflows/ai-guard.yml"]
+    end
+    AG -- "hook JSON" --> AD
+    CC -- "hook JSON" --> AD
+    AD -- "canonical event" --> CORE
+    CORE --> ST
+    CORE -- reads --> CFG
+    CORE -- reads --> SPEC
+    AD -- "adapters sync" --> GEN
+    GH -- "ai-guard check --staged" --> CORE
+    WF -- "ai-guard ci" --> CORE
+    OT -. "floor only" .-> GH
+```
+
+## 5. Repository layout
+
+```text
+ai-dev-blueprint/
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── PLAN.md
+│   ├── specs/                      # One spec per component (front-matter + 6 sections)
+│   ├── adr/                        # Architecture decision records
+│   └── archive/                    # Superseded plans (v2)
+├── .github/workflows/engine-ci.yml # Blueprint CI: OS x Python matrix + template smoke test
+├── engine/
+│   ├── pyproject.toml              # Console script `ai-guard`, zero runtime dependencies
+│   ├── src/ai_guard/
+│   │   ├── cli.py
+│   │   ├── doctor.py               # Environment and active-layer report
+│   │   ├── core/
+│   │   │   ├── policy.py           # .blueprint.json loading, schema and engine-range checks
+│   │   │   ├── version.py          # Minimal version-range parser
+│   │   │   ├── frontmatter.py      # Minimal front-matter subset parser
+│   │   │   ├── gitutil.py          # git subprocess helpers
+│   │   │   ├── globs.py            # Glob matching with ** support
+│   │   │   ├── events.py           # Canonical Event / Decision types
+│   │   │   ├── rules.py            # Event -> Decision (PreEdit, PreShell, PostEdit, Stop)
+│   │   │   ├── guardrails.py       # Diff scanner, protected files, hooksPath
+│   │   │   ├── lock.py             # OS read-only lock
+│   │   │   ├── state.py            # state.json load/save
+│   │   │   ├── fingerprint.py      # Tree fingerprint (attestation hash)
+│   │   │   ├── verify.py           # Check runner, REPORT.md, staged pipeline
+│   │   │   ├── task.py             # Phase state machine
+│   │   │   ├── spec_gate.py        # Touch scope, spec immutability, Tier 1 budget
+│   │   │   ├── review.py           # Review bundle and verdict
+│   │   │   └── ci.py               # `ai-guard ci` orchestration
+│   │   ├── stacks/python.py
+│   │   └── adapters/
+│   │       ├── base.py
+│   │       ├── generic.py
+│   │       ├── claude.py
+│   │       └── antigravity.py
+│   └── tests/                      # unittest + fixtures/<harness>/*.json
+├── copier.yml
+└── template/                       # See specs/template.md
+```
+
+## 6. Components
+
+| Component | Responsibility | Spec |
+| :--- | :--- | :--- |
+| CLI, policy, versioning | Command surface, `.blueprint.json`, compatibility gate, distribution | [engine-cli.md](specs/engine-cli.md) |
+| Guardrails and lock | Added-line scanner, protected files, hooksPath, OS lock | [guardrails-lock.md](specs/guardrails-lock.md) |
+| Verify and attestation | Fingerprint, stack checks, REPORT.md, pre-commit pipeline | [verify-attestation.md](specs/verify-attestation.md) |
+| Task workflow | Phases, spec format, scope gate, review bundle and verdict | [task-workflow.md](specs/task-workflow.md) |
+| Adapters | Canonical events, rules, hook entry, generated files, drift, doctor | [adapters.md](specs/adapters.md) |
+| Template | Copier questions, rendered files, Python preset | [template.md](specs/template.md) |
+| CI | `ai-guard ci`, project workflow, blueprint workflow | [ci.md](specs/ci.md) |
+
+## 7. Enforcement layers
+
+| Layer | Mechanism | Harness-dependent | Role |
+| :--- | :--- | :--- | :--- |
+| L0 | `AGENTS.md` + generated bridges | Yes (loading) | Soft guidance |
+| L1 | OS read-only lock | No | Speed bump against direct edits |
+| L2 | Harness hooks through adapters | Yes | Real-time block and feedback |
+| L3 | Harness permission settings (user-level, for example the Antigravity terminal policy) | Yes | Extra approval prompts; documented only |
+| L4 | `ai-guard verify`: checks + scope gate + REPORT | No | Agent self-check and attestation |
+| L5 | Pre-commit `ai-guard check --staged` | No | **Floor**: re-runs guardrails and fast checks |
+| L6 | CI `ai-guard ci` | No | **Floor**: full re-run, server-side |
+
+Harness tiers:
+
+| Tier | Harnesses | Active layers |
+| :--- | :--- | :--- |
+| Native hooks | Antigravity, Claude Code (MVP). Gemini CLI, Cursor (S6; verify support first) | L0–L6 |
+| Permission or sandbox only | Codex CLI (S6; verify support first) | L0, L1, L3–L6 |
+| None | Aider, web chat, unknown harnesses | L0 (if `AGENTS.md` is read), L1, L4–L6 |
+
+## 8. Canonical events
+
+Detail: [adapters.md](specs/adapters.md) and [task-workflow.md](specs/task-workflow.md).
+
+| Event | Fires | Decision |
+| :--- | :--- | :--- |
+| `PreEdit` | Before a file-write tool | Deny protected files, `.verify/**`, the active spec, and paths outside the touch scope (Tier 2). Review phase: deny all except `.verify/REVIEW.md` |
+| `PreShell` | Before a shell tool | Deny dangerous commands; ask the human for human-only commands; otherwise no opinion |
+| `PostEdit` | After a file-write tool | Report guardrail findings to the agent where the harness supports feedback |
+| `Stop` | Agent ends its turn | In the execute phase, keep the agent working until REPORT matches the current fingerprint |
+
+## 9. State and artifacts
+
+| Path | Committed | Protected | Written by |
+| :--- | :--- | :--- | :--- |
+| `.blueprint.json` | Yes | Always | Copier, human |
+| `AGENTS.md`, `docs/prompts/*` | Yes | Yes | Copier, human |
+| Generated adapter files | Yes | Yes (implicit) | `ai-guard adapters sync` |
+| `docs/specs/<feature>.md` | Yes | Active spec during execute | `[Planner]`; human approves |
+| `<git-dir>/ai-guard/state.json` | No (inside `.git`) | n/a | `ai-guard task *`, `lock`, `unlock` |
+| `.verify/REPORT.md`, `REVIEW_BUNDLE.md`, `REVIEW.md` | No (gitignored) | n/a | `verify`, `task review`, `[Reviewer]` |
+
+## 10. Workflow
+
+```mermaid
+stateDiagram-v2
+    [*] --> idle
+    idle --> execute: task start SPEC or --micro (human)
+    execute --> review: task review (Tier 2, REPORT matches)
+    review --> execute: task resume
+    execute --> idle: commit + task done (human, Tier 1)
+    review --> idle: commit + task done (human, Tier 2)
+    execute --> idle: task done --abort (human)
+```
+
+- **Idle** is the human mode. Agents may edit, except protected files. Pre-commit runs guardrails and fast checks only; partial commits are allowed. CI runs everything.
+- **Tier 1 (micro)**: `task start --micro`, at most `tier1_max_lines` changed lines, verify green, human reviews the diff, commit.
+- **Tier 2 (spec)**: Interview → Spec `APPROVED` → `task start <spec>` → Executor (TDD + verify) → `task review` → Reviewer in fresh context writes `REVIEW.md` → human commits → `task done`.
+
+## 11. Versioning and distribution
+
+- Engine tags: immutable `engine-vX.Y.Z` and floating `engine-vX.Y` (moved to the latest patch).
+- Template tags: `template-vX.Y.Z`.
+- Install (dev machines and CI): `uv tool install "git+<repo-url>@engine-vX.Y#subdirectory=engine"`. Editable install only for blueprint development.
+- `.blueprint.json` declares `schema_version` and an `engine` range (for example `>=0.1,<0.2`). Pre-1.0: patch = compatible, minor = may break.
+
+## 12. Harness support roadmap
+
+| Harness | Stage | Mechanism |
+| :--- | :--- | :--- |
+| generic | S4 | Floor only; no generated files |
+| Claude Code | S4 | `.claude/settings.json` hooks, `CLAUDE.md`, `.claude/skills/` |
+| Antigravity | S4 | `.agents/hooks.json`, `.agents/skills/`; reads `AGENTS.md` natively |
+| Gemini CLI, Codex CLI, Cursor | S6 | Classify tier after checking current docs; capture real payload fixtures |
+
+## 13. Decisions
+
+| ADR | Title |
+| :--- | :--- |
+| [0001](adr/0001-core-adapters-monorepo.md) | Core + harness adapters inside the hybrid monorepo |
+| [0002](adr/0002-enforcement-floor.md) | Harness-independent enforcement floor |
+| [0003](adr/0003-engine-distribution-versioning.md) | Engine distribution through git tags and compatible ranges |
+| [0004](adr/0004-generated-adapter-files.md) | Engine-generated, committed adapter files |
+| [0005](adr/0005-task-state-review-gate.md) | Task phase state and review verdict gate |
+| [0006](adr/0006-attestation-fingerprint.md) | Staging-stable tree fingerprint |
+| [0007](adr/0007-spec-front-matter.md) | Stdlib-parsable spec front-matter |
+| [0008](adr/0008-human-only-commands.md) | Human-only commands through harness approval prompts |
+
+## 14. Known limitations and open items
+
+Limitations:
+
+- Hook payload formats change between harness versions. Mitigation: real payload fixtures, `ai-guard doctor`, and the floor.
+- On Windows, git cannot replace read-only files during checkout, pull, or `copier update`. Run `ai-guard unlock` first.
+- Root ignores read-only permissions. WSL `/mnt/*` without the `metadata` mount option ignores `chmod`.
+- Antigravity `PostToolUse` cannot return feedback. PostEdit findings surface at Stop and verify instead.
+- The `PreShell` deny-list is a regex heuristic. The floor remains the authority.
+
+Open items (resolve during S4 and S6):
+
+1. Antigravity "no opinion" `PreToolUse` output: does `{}` keep the default permission flow, or is `ask` required?
+2. Antigravity file-write tool names and argument keys (confirm from captured fixtures).
+3. Claude Code hook payload and output contract (confirm against current docs and fixtures).
+4. CI access to the blueprint repo if it is private.
+5. Hook and permission capabilities of Gemini CLI, Codex CLI and Cursor.

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-guard"
+dynamic = ["version"]
+description = "Deterministic, zero-token quality guardrails for AI-assisted development."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+ai-guard = "ai_guard.cli:main"
+
+[tool.hatch.version]
+path = "src/ai_guard/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_guard"]

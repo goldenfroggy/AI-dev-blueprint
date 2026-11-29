@@ -1,0 +1,108 @@
+---
+status: DRAFT
+tier: 2
+touch:
+  - +engine/src/ai_guard/core/ci.py
+  - engine/src/ai_guard/cli.py
+  - +engine/tests/test_ci.py
+  - +template/.github/workflows/ai-guard.yml.jinja
+  - +.github/workflows/engine-ci.yml
+---
+
+# Spec: CI floor
+
+## 1. Scope / Out of scope
+
+**In scope:** The `ai-guard ci` command; the project workflow template (GitHub Actions); the blueprint's own `engine-ci` workflow; branch protection guidance.
+
+**Out of scope:** GitLab and other CI providers; private-repo authentication (open item 4).
+
+## 2. Data contracts
+
+### 2.1 `ai-guard ci --base REF`
+
+1. Compatibility gate.
+2. `doctor --ci` checks (version, schema, adapter drift).
+3. `check --range REF...HEAD`:
+   - Guardrail pattern findings → failure.
+   - Protected-file changes → notice, not failure. The list is printed and, if `GITHUB_STEP_SUMMARY` is set, appended to it.
+   - hooksPath and `.verify/` checks are skipped (not meaningful in CI).
+4. `verify --no-report`: all stack checks. Task gates are skipped (no task state in CI).
+
+Exit 1 if any step fails.
+
+### 2.2 Project workflow (`template/.github/workflows/ai-guard.yml.jinja`)
+
+```yaml
+name: ai-guard
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  ai-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - run: uv tool install "{{ engine_source }}@engine-v{{ engine_series }}#subdirectory=engine"
+{%- if 'python' in stacks %}
+      - run: uv sync
+{%- endif %}
+      - name: Resolve base
+        id: base
+        shell: bash
+        run: |
+          if [ "${{ '{{' }} github.event_name {{ '}}' }}" = "pull_request" ]; then
+            echo "ref=origin/${{ '{{' }} github.base_ref {{ '}}' }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ '{{' }} github.event.before {{ '}}' }}" != "0000000000000000000000000000000000000000" ]; then
+            echo "ref=${{ '{{' }} github.event.before {{ '}}' }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=4b825dc642cb6eb9a060e54bf8d69288fbee4904" >> "$GITHUB_OUTPUT"
+          fi
+      - run: ai-guard ci --base "${{ '{{' }} steps.base.outputs.ref {{ '}}' }}"
+```
+
+- GitHub expressions are escaped from Jinja as shown.
+- The engine series appears both here and in `.blueprint.json`. If they diverge, the compatibility gate fails loudly.
+
+### 2.3 Branch protection (documented in the template README)
+
+Mark `ai-guard / ai-guard` as a required status check on `main`. This is a recommendation; the engine does not configure GitHub.
+
+### 2.4 Blueprint workflow (`.github/workflows/engine-ci.yml`)
+
+| Job | Matrix | Steps |
+| :--- | :--- | :--- |
+| `unit` | `windows-latest`, `ubuntu-latest` × Python 3.10, 3.13 | `env: PYTHONPATH: engine/src`; `python -m unittest discover -s engine/tests -t engine` (owned by engine-cli spec) |
+| `smoke` | `windows-latest`, `ubuntu-latest` | Install uv; `uv tool install -e ./engine`; `uv tool install copier`; `copier copy --trust --defaults --vcs-ref HEAD --data project_name=smoke . <tmp>/smoke`; in `smoke`: `ai-guard verify`, assert protected files are read-only, run a negative case (`# noqa` commit must fail) |
+
+`ubuntu-latest` stands in for real Linux machines and WSL. WSL-specific behavior (drvfs `/mnt/*`) is tested manually in S5.
+
+## 3. Edge cases
+
+- Shallow clone → `fetch-depth: 0` is required for `REF...HEAD`.
+- First push of a new branch (`before` = zeros) → empty-tree base, so the whole tree is scanned.
+- A force-push where `before` no longer exists → `check --range` fails with exit 3 `base not found`. Accepted; rerun on a PR.
+- The blueprint repo is private → installing the engine fails; documented as open item 4.
+
+## 4. File Touch Map
+
+See front-matter `touch`.
+
+## 5. Acceptance criteria
+
+- **Given** a PR that adds `# noqa` in `src/`, **then** the `ai-guard` job fails.
+- **Given** a PR that modifies `pyproject.toml` only, **then** the job passes and the summary lists the protected change.
+- **Given** a manual edit of a generated adapter file, **then** the job fails with drift.
+- **Given** an engine installed outside the range, **then** the job fails with exit 3.
+- `engine-ci` is green on both OS for `unit` and `smoke`.
+
+## 6. Atomic TDD steps
+
+1. `ci.py` orchestration with stubbed steps (exit-code aggregation, summary writing).
+2. `--range` notice mode for protected files (extends guardrails).
+3. Workflow template rendered in the smoke job; YAML parsed and linted (`actionlint` optional, manual).
+4. `engine-ci.yml` `unit` job (S1), then the `smoke` job (S2).
