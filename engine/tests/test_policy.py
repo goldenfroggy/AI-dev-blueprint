@@ -1,0 +1,296 @@
+"""Unit tests for ai_guard.core.policy."""
+
+from __future__ import annotations
+
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+from ai_guard.core.policy import (
+    DEFAULT_SOURCE_DIRS,
+    DEFAULT_TIER1_MAX_LINES,
+    POLICY_FILENAME,
+    SUPPORTED_SCHEMAS,
+    AllowRule,
+    Policy,
+    PolicyError,
+    load_policy,
+    parse_policy,
+)
+from ai_guard.core.version import Clause
+
+
+def _minimal_payload() -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "engine": ">=0.1,<0.2",
+        "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+        "stacks": ["python"],
+        "harnesses": ["antigravity", "claude"],
+        "protected_files": ["pyproject.toml", ".githooks/*"],
+    }
+
+
+class ParsePolicyTests(unittest.TestCase):
+    def test_parses_full_valid_policy(self) -> None:
+        raw = {
+            "schema_version": 1,
+            "engine": ">=0.1,<0.2",
+            "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+            "stacks": ["python"],
+            "harnesses": ["antigravity", "claude"],
+            "source_dirs": ["src/**", "tests/**"],
+            "protected_files": [".githooks/*", ".blueprint.json", "pyproject.toml"],
+            "guardrail_allow": [
+                {
+                    "path": "src/legacy/**",
+                    "pattern": "type-ignore",
+                    "reason": "untyped vendor SDK",
+                }
+            ],
+            "deny_extra": [r"rm\s+-rf"],
+            "tier1_max_lines": 40,
+        }
+
+        policy = parse_policy(raw)
+
+        self.assertIsInstance(policy, Policy)
+        self.assertEqual(SUPPORTED_SCHEMAS, frozenset({1}))
+        self.assertEqual(policy.schema_version, 1)
+        self.assertEqual(policy.engine, ">=0.1,<0.2")
+        self.assertEqual(
+            policy.engine_range,
+            (Clause(">=", (0, 1, 0)), Clause("<", (0, 2, 0))),
+        )
+        self.assertEqual(
+            policy.engine_source,
+            "git+https://github.com/OWNER/ai-dev-blueprint",
+        )
+        self.assertEqual(policy.stacks, ("python",))
+        self.assertEqual(policy.harnesses, ("antigravity", "claude"))
+        self.assertEqual(policy.source_dirs, ("src/**", "tests/**"))
+        self.assertEqual(
+            policy.protected_files,
+            (".githooks/*", ".blueprint.json", "pyproject.toml"),
+        )
+        self.assertEqual(
+            policy.guardrail_allow,
+            (
+                AllowRule(
+                    path="src/legacy/**",
+                    pattern="type-ignore",
+                    reason="untyped vendor SDK",
+                ),
+            ),
+        )
+        self.assertEqual(policy.deny_extra, (r"rm\s+-rf",))
+        self.assertEqual(policy.tier1_max_lines, 40)
+
+    def test_applies_defaults_and_implicit_blueprint_json(self) -> None:
+        policy = parse_policy(_minimal_payload())
+
+        self.assertEqual(policy.source_dirs, DEFAULT_SOURCE_DIRS)
+        self.assertEqual(policy.source_dirs, ("src/**", "tests/**"))
+        self.assertEqual(policy.guardrail_allow, ())
+        self.assertEqual(policy.deny_extra, ())
+        self.assertEqual(policy.tier1_max_lines, DEFAULT_TIER1_MAX_LINES)
+        self.assertEqual(policy.tier1_max_lines, 30)
+        self.assertEqual(
+            policy.protected_files,
+            ("pyproject.toml", ".githooks/*", ".blueprint.json"),
+        )
+
+    def test_does_not_duplicate_blueprint_json_in_protected_files(self) -> None:
+        raw = _minimal_payload()
+        raw["protected_files"] = [".blueprint.json", "pyproject.toml"]
+
+        policy = parse_policy(raw)
+
+        self.assertEqual(policy.protected_files.count(".blueprint.json"), 1)
+
+    def test_normalizes_backslashes_in_glob_paths(self) -> None:
+        raw = _minimal_payload()
+        raw["source_dirs"] = [r"src\**", r"tests\unit\**"]
+        raw["protected_files"] = [r".githooks\*", r"docs\prompts\*"]
+        raw["guardrail_allow"] = [
+            {
+                "path": r"src\legacy\**",
+                "pattern": "noqa",
+                "reason": "legacy",
+            }
+        ]
+
+        policy = parse_policy(raw)
+
+        self.assertEqual(policy.source_dirs, ("src/**", "tests/unit/**"))
+        self.assertEqual(
+            policy.protected_files,
+            (".githooks/*", "docs/prompts/*", ".blueprint.json"),
+        )
+        self.assertEqual(policy.guardrail_allow[0].path, "src/legacy/**")
+
+    def test_rejects_non_object_root(self) -> None:
+        for root in ([], "str", 123, None):
+            with self.subTest(root=root):
+                with self.assertRaises(PolicyError) as ctx:
+                    parse_policy(root)
+                self.assertIsInstance(ctx.exception, ValueError)
+
+    def test_rejects_schema_version_errors(self) -> None:
+        cases: list[dict[str, object]] = [
+            {k: v for k, v in _minimal_payload().items() if k != "schema_version"},
+            {**_minimal_payload(), "schema_version": 2},
+            {**_minimal_payload(), "schema_version": 0},
+            {**_minimal_payload(), "schema_version": "1"},
+            {**_minimal_payload(), "schema_version": True},
+        ]
+        for raw in cases:
+            with self.subTest(schema_version=raw.get("schema_version")):
+                with self.assertRaises(PolicyError) as ctx:
+                    parse_policy(raw)
+                self.assertIn("schema_version", str(ctx.exception))
+
+    def test_checks_schema_version_before_unknown_keys(self) -> None:
+        raw = {**_minimal_payload(), "schema_version": 2, "future_key": 123}
+        with self.assertRaises(PolicyError) as ctx:
+            parse_policy(raw)
+        message = str(ctx.exception)
+        self.assertIn("schema_version", message)
+        self.assertNotIn("future_key", message)
+
+    def test_rejects_unknown_key(self) -> None:
+        raw = {**_minimal_payload(), "stack": ["python"]}
+        with self.assertRaises(PolicyError) as ctx:
+            parse_policy(raw)
+        self.assertIn("stack", str(ctx.exception))
+
+    def test_rejects_missing_required_keys(self) -> None:
+        required = ("engine", "engine_source", "stacks", "harnesses", "protected_files")
+        for key in required:
+            with self.subTest(missing=key):
+                raw = {k: v for k, v in _minimal_payload().items() if k != key}
+                with self.assertRaises(PolicyError) as ctx:
+                    parse_policy(raw)
+                self.assertIn(key, str(ctx.exception))
+
+    def test_rejects_invalid_engine_range(self) -> None:
+        for bad_range in ("", "not-a-range", ">=0.1.0.dev0"):
+            with self.subTest(engine=bad_range):
+                raw = {**_minimal_payload(), "engine": bad_range}
+                with self.assertRaises(PolicyError):
+                    parse_policy(raw)
+
+    def test_rejects_invalid_field_types_and_values(self) -> None:
+        bad_payloads: list[tuple[str, dict[str, object]]] = [
+            ("engine_source_int", {**_minimal_payload(), "engine_source": 123}),
+            ("engine_source_empty", {**_minimal_payload(), "engine_source": "   "}),
+            ("stacks_str", {**_minimal_payload(), "stacks": "python"}),
+            ("stacks_item_int", {**_minimal_payload(), "stacks": [1]}),
+            ("stacks_item_empty", {**_minimal_payload(), "stacks": [""]}),
+            ("harnesses_str", {**_minimal_payload(), "harnesses": "claude"}),
+            ("source_dirs_dict", {**_minimal_payload(), "source_dirs": {}}),
+            ("protected_files_int", {**_minimal_payload(), "protected_files": [1]}),
+            ("deny_extra_str", {**_minimal_payload(), "deny_extra": "rm"}),
+            ("deny_extra_bad_regex", {**_minimal_payload(), "deny_extra": ["[unclosed"]}),
+            ("tier1_bool", {**_minimal_payload(), "tier1_max_lines": True}),
+            ("tier1_str", {**_minimal_payload(), "tier1_max_lines": "30"}),
+            ("tier1_zero", {**_minimal_payload(), "tier1_max_lines": 0}),
+            ("tier1_neg", {**_minimal_payload(), "tier1_max_lines": -5}),
+            ("allow_not_list", {**_minimal_payload(), "guardrail_allow": {}}),
+            ("allow_entry_not_dict", {**_minimal_payload(), "guardrail_allow": ["bad"]}),
+            (
+                "allow_missing_reason",
+                {
+                    **_minimal_payload(),
+                    "guardrail_allow": [{"path": "src/**", "pattern": "noqa"}],
+                },
+            ),
+            (
+                "allow_extra_key",
+                {
+                    **_minimal_payload(),
+                    "guardrail_allow": [
+                        {
+                            "path": "src/**",
+                            "pattern": "noqa",
+                            "reason": "ok",
+                            "extra": "x",
+                        }
+                    ],
+                },
+            ),
+            (
+                "allow_empty_value",
+                {
+                    **_minimal_payload(),
+                    "guardrail_allow": [
+                        {"path": "src/**", "pattern": " ", "reason": "ok"}
+                    ],
+                },
+            ),
+            (
+                "allow_non_str",
+                {
+                    **_minimal_payload(),
+                    "guardrail_allow": [
+                        {"path": "src/**", "pattern": 123, "reason": "ok"}
+                    ],
+                },
+            ),
+        ]
+
+        for label, raw in bad_payloads:
+            with self.subTest(label=label):
+                with self.assertRaises(PolicyError):
+                    parse_policy(raw)
+
+
+class LoadPolicyTests(unittest.TestCase):
+    def test_loads_from_repo_dir_and_explicit_file(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_path = root / POLICY_FILENAME
+            policy_path.write_text(json.dumps(_minimal_payload()), encoding="utf-8")
+
+            from_dir = load_policy(root)
+            from_file = load_policy(policy_path)
+            self.assertEqual(from_dir, from_file)
+
+    def test_loads_read_only_policy_file(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_path = root / POLICY_FILENAME
+            policy_path.write_text(json.dumps(_minimal_payload()), encoding="utf-8")
+            os.chmod(policy_path, stat.S_IREAD)
+            try:
+                policy = load_policy(root)
+                self.assertEqual(policy.schema_version, 1)
+            finally:
+                os.chmod(policy_path, stat.S_IREAD | stat.S_IWRITE)
+
+    def test_missing_file_raises_policy_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(PolicyError):
+                load_policy(Path(tmp))
+
+    def test_invalid_json_reports_line_and_column(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_path = root / POLICY_FILENAME
+            policy_path.write_text('{\n  "schema_version": 1,\n  bad\n}', encoding="utf-8")
+
+            with self.assertRaises(PolicyError) as ctx:
+                load_policy(root)
+            message = str(ctx.exception)
+            self.assertIn("line 3", message)
+            self.assertIn("column 3", message)
+
+
+if __name__ == "__main__":
+    unittest.main()
