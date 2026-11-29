@@ -15,6 +15,7 @@ You are acting as `[Reviewer]` in a fresh context.
 3. **Scope**: all changed paths match the spec `touch` list and no unrelated changes are included.
 4. **Architecture & boundaries**: module boundaries in `docs/ARCHITECTURE.md` are respected.
 5. **Verification evidence**: `.verify/REPORT.md` matches the bundle fingerprint and all checks passed.
+6. **Clean code**: clear naming and shallow control flow, small single-responsibility functions/modules, and no duplicated logic or dead code.
 
 ## Required output (`.verify/REVIEW.md`)
 

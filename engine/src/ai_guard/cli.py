@@ -25,7 +25,15 @@ from ai_guard.core.lock import (
     unlock_repo,
 )
 from ai_guard.core.policy import Policy, PolicyError, load_policy
+from ai_guard.core.spec_gate import SpecError
 from ai_guard.core.state import StateError
+from ai_guard.core.task import (
+    task_done,
+    task_resume,
+    task_review,
+    task_start,
+    task_status,
+)
 from ai_guard.core.verify import (
     ToolMissingError,
     format_staged_result,
@@ -208,6 +216,35 @@ def _dispatch(
             print(warning, file=sys.stderr)
         return EXIT_OK
 
+    if args.command == "task":
+        assert repo_root is not None and policy is not None
+        if args.task_command == "start":
+            task_res = task_start(
+                repo_root,
+                policy,
+                spec_path=args.spec,
+                micro=args.micro,
+                executor=args.executor,
+                cwd=Path.cwd(),
+            )
+        elif args.task_command == "review":
+            task_res = task_review(repo_root)
+        elif args.task_command == "resume":
+            task_res = task_resume(repo_root)
+        elif args.task_command == "done":
+            task_res = task_done(repo_root, abort=args.abort)
+        elif args.task_command == "status":
+            task_res = task_status(repo_root)
+        else:  # pragma: no cover
+            print(f"ai-guard {_command_label(args)}: not implemented", file=sys.stderr)
+            return EXIT_USAGE
+
+        for warning in task_res.warnings:
+            print(warning, file=sys.stderr)
+        stream = sys.stdout if task_res.passed else sys.stderr
+        print(task_res.message, file=stream)
+        return EXIT_OK if task_res.passed else EXIT_FAIL
+
     print(f"ai-guard {_command_label(args)}: not implemented", file=sys.stderr)
     return EXIT_USAGE
 
@@ -239,7 +276,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             repo_root, policy = None, None
         return _dispatch(args, repo_root, policy)
-    except (GitError, PolicyError, CompatibilityError, StateError, ToolMissingError) as exc:
+    except (
+        GitError,
+        PolicyError,
+        CompatibilityError,
+        SpecError,
+        StateError,
+        ToolMissingError,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
     except Exception as exc:

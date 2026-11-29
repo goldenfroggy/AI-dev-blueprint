@@ -31,6 +31,7 @@ from ai_guard.core.state import (
     StateError,
     TaskState,
     load_state,
+    reset_state,
     save_state,
     set_unlocked,
     state_path,
@@ -165,6 +166,31 @@ class StateTests(unittest.TestCase):
             code, _stdout, stderr = _run_cli(root, ["status"])
             self.assertEqual(code, cli.EXIT_CONFIG)
             self.assertIn("schema", stderr)
+            self.assertIn("task done --abort", stderr)
+
+    def test_reset_state_preserves_lock_when_valid_and_recovers_from_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+
+            save_state(
+                root,
+                TaskState(phase="execute", task_id="t1", tier=1, unlocked=True),
+            )
+            recovered = reset_state(root)
+            self.assertEqual(recovered.phase, "idle")
+            self.assertTrue(recovered.unlocked)
+            self.assertIsNone(recovered.task_id)
+
+            spath = state_path(root)
+            spath.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(StateError) as ctx:
+                load_state(root)
+            self.assertIn("task done --abort", str(ctx.exception))
+
+            from_corrupt = reset_state(root)
+            self.assertEqual(from_corrupt, TaskState(unlocked=False))
+            self.assertEqual(load_state(root), TaskState(unlocked=False))
 
 
 class LockAndUnlockTests(unittest.TestCase):

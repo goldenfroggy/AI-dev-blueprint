@@ -14,6 +14,7 @@ from ai_guard.core.gitutil import get_git_dir
 STATE_SCHEMA_VERSION = 1
 VALID_PHASES: frozenset[str] = frozenset({"idle", "execute", "review"})
 Phase = Literal["idle", "execute", "review"]
+_CORRUPT_HINT = " (run 'ai-guard task done --abort' to reset)"
 
 _OPTIONAL_STR_FIELDS: tuple[str, ...] = (
     "task_id",
@@ -56,31 +57,31 @@ def state_path(repo_root: Path) -> Path:
 
 def _parse_state(data: object, *, source: Path) -> TaskState:
     if not isinstance(data, dict):
-        raise StateError(f"{source}: top-level value must be a JSON object")
+        raise StateError(f"{source}: top-level value must be a JSON object{_CORRUPT_HINT}")
 
     schema = data.get("schema")
     if not _is_strict_int(schema) or schema != STATE_SCHEMA_VERSION:
         raise StateError(
-            f"{source}: unsupported state schema {schema!r} (expected {STATE_SCHEMA_VERSION})"
+            f"{source}: unsupported state schema {schema!r} (expected {STATE_SCHEMA_VERSION}){_CORRUPT_HINT}"
         )
 
     phase = data.get("phase")
     if not isinstance(phase, str) or phase not in VALID_PHASES:
-        raise StateError(f"{source}: invalid phase {phase!r}")
+        raise StateError(f"{source}: invalid phase {phase!r}{_CORRUPT_HINT}")
 
     unlocked = data.get("unlocked", False)
     if not isinstance(unlocked, bool):
-        raise StateError(f"{source}: 'unlocked' must be a boolean")
+        raise StateError(f"{source}: 'unlocked' must be a boolean{_CORRUPT_HINT}")
 
     tier = data.get("tier")
     if tier is not None and not _is_strict_int(tier):
-        raise StateError(f"{source}: 'tier' must be an integer or null")
+        raise StateError(f"{source}: 'tier' must be an integer or null{_CORRUPT_HINT}")
 
     str_values: dict[str, str | None] = {}
     for field in _OPTIONAL_STR_FIELDS:
         val = data.get(field)
         if val is not None and not isinstance(val, str):
-            raise StateError(f"{source}: {field!r} must be a string or null")
+            raise StateError(f"{source}: {field!r} must be a string or null{_CORRUPT_HINT}")
         str_values[field] = val
 
     return TaskState(
@@ -106,13 +107,13 @@ def load_state(repo_root: Path) -> TaskState:
     try:
         raw_text = path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise StateError(f"Unable to read {path}: {exc}") from exc
+        raise StateError(f"Unable to read {path}: {exc}{_CORRUPT_HINT}") from exc
 
     try:
         raw_data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise StateError(
-            f"{path}: invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+            f"{path}: invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}{_CORRUPT_HINT}"
         ) from exc
 
     return _parse_state(raw_data, source=path)
@@ -154,3 +155,16 @@ def set_unlocked(repo_root: Path, unlocked: bool) -> TaskState:
     updated = replace(current, unlocked=unlocked)
     save_state(repo_root, updated)
     return updated
+
+
+def reset_state(repo_root: Path, *, preserve_unlocked: bool = True) -> TaskState:
+    """Reset state.json to idle, tolerating corrupt JSON/schema."""
+    unlocked = False
+    if preserve_unlocked:
+        try:
+            unlocked = load_state(repo_root).unlocked
+        except StateError:
+            unlocked = False
+    reset = TaskState(unlocked=unlocked)
+    save_state(repo_root, reset)
+    return reset

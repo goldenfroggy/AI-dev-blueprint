@@ -8,9 +8,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from ai_guard.core.fingerprint import compute_tree_fingerprint
 from ai_guard.core.guardrails import Finding
 from ai_guard.core.policy import Policy, load_policy
-from ai_guard.core.verify import format_staged_result, run_staged_pipeline
+from ai_guard.core.review import review_path
+from ai_guard.core.state import TaskState, save_state
+from ai_guard.core.verify import (
+    format_staged_result,
+    run_staged_pipeline,
+    write_report,
+)
 
 
 def _run_git(root: Path, *args: str) -> str:
@@ -165,6 +172,141 @@ class StagedPipelineTests(unittest.TestCase):
             out = format_staged_result(fast_fail)
             self.assertIn("ruff-lint", out)
             self.assertIn("E501 line too long", out)
+
+    def test_task_mode_clean_worktree_attestation_forged_report_and_review_gate(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            policy = _write_blueprint(root)
+            (root / "src").mkdir()
+            (root / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "initial")
+            base = _run_git(root, "rev-parse", "HEAD").strip()
+
+            save_state(
+                root,
+                TaskState(
+                    phase="execute",
+                    task_id="t1",
+                    tier=1,
+                    base=base,
+                    executor="anthropic/claude",
+                ),
+            )
+
+            # 1) Unstaged leftover or untracked file fails before fast checks
+            (root / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")
+            _run_git(root, "add", "src/a.py")
+            (root / "src" / "a.py").write_text("x = 3\n", encoding="utf-8")
+            (root / "extra.txt").write_text("leftover\n", encoding="utf-8")
+            runner_calls = 0
+
+            def ok_runner(_argv: object, _cwd: Path) -> tuple[int, str]:
+                nonlocal runner_calls
+                runner_calls += 1
+                return 0, "ok"
+
+            dirty_res = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertFalse(dirty_res.passed)
+            self.assertEqual(runner_calls, 0)
+            self.assertIn("commit all changes in task mode", format_staged_result(dirty_res))
+
+            (root / "extra.txt").unlink()
+            _run_git(root, "add", "src/a.py")
+
+            # 2) Missing REPORT.md fails after fast checks
+            no_rep = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertFalse(no_rep.passed)
+            self.assertEqual(runner_calls, 3)
+            self.assertIn("REPORT.md missing", format_staged_result(no_rep))
+
+            # 3) Mismatched REPORT.md fingerprint fails
+            fp = compute_tree_fingerprint(root)
+            write_report(
+                root,
+                engine_version="0.1.0",
+                head=fp.head,
+                fingerprint="wrong" * 10,
+                task="t1",
+                tier="1",
+                results=(),
+            )
+            mismatch = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertFalse(mismatch.passed)
+            self.assertIn("fingerprint mismatch: run ai-guard verify", format_staged_result(mismatch))
+
+            # 4) Forged REPORT.md with valid fingerprint but failing Ruff fails at step 6
+            write_report(
+                root,
+                engine_version="0.1.0",
+                head=fp.head,
+                fingerprint=fp.fingerprint,
+                task="t1",
+                tier="1",
+                results=(),
+            )
+            forged = run_staged_pipeline(
+                root, policy, runner=lambda _a, _c: (1, "F401 unused")
+            )
+            self.assertFalse(forged.passed)
+            self.assertIn("ruff-lint", format_staged_result(forged))
+
+            # 5) Tier 1 matching REPORT.md passes without REVIEW.md
+            t1_pass = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertTrue(t1_pass.passed)
+
+            # 6) Tier 2 checks REVIEW.md (missing, wrong hash, fail, pass + cross-vendor)
+            save_state(
+                root,
+                TaskState(
+                    phase="review",
+                    task_id="t2",
+                    tier=2,
+                    spec="docs/specs/x.md",
+                    base=base,
+                    executor="anthropic/claude",
+                ),
+            )
+            no_rev = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertFalse(no_rev.passed)
+            self.assertIn("REVIEW.md missing", format_staged_result(no_rev))
+
+            review_path(root).write_text(
+                f"---\nverdict: pass\nreviewer: openai/gpt\ndiff_sha256: bad\n---\n",
+                encoding="utf-8",
+            )
+            bad_hash = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertFalse(bad_hash.passed)
+            self.assertIn("diff_sha256", format_staged_result(bad_hash))
+
+            review_path(root).write_text(
+                f"---\nverdict: fail\nreviewer: openai/gpt\ndiff_sha256: {fp.fingerprint}\n---\n",
+                encoding="utf-8",
+            )
+            fail_verdict = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertFalse(fail_verdict.passed)
+            self.assertIn("fail", format_staged_result(fail_verdict))
+
+            # Same-vendor pass emits notice but still passes
+            review_path(root).write_text(
+                f"---\nverdict: pass\nreviewer: anthropic/claude-opus\ndiff_sha256: {fp.fingerprint}\n---\n",
+                encoding="utf-8",
+            )
+            same_vendor_pass = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertTrue(same_vendor_pass.passed)
+            self.assertIn("notice", format_staged_result(same_vendor_pass))
+
+            # Cross-vendor pass -> completely clean
+            review_path(root).write_text(
+                f"---\nverdict: pass\nreviewer: openai/gpt\ndiff_sha256: {fp.fingerprint}\n---\n",
+                encoding="utf-8",
+            )
+            clean_pass = run_staged_pipeline(root, policy, runner=ok_runner)
+            self.assertTrue(clean_pass.passed)
+            self.assertEqual(format_staged_result(clean_pass), "0 findings (0 allowed)")
 
 
 if __name__ == "__main__":

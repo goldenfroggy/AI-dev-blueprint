@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ai_guard.core.globs import normalize_path
+from ai_guard.core.globs import match_glob, normalize_path
 
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 ZERO_SHA = "0" * 40
@@ -173,3 +174,121 @@ def list_untracked_files(repo_root: Path) -> tuple[str, ...]:
         for entry in result.stdout.split("\0")
         if entry
     )
+
+
+@dataclass(frozen=True, slots=True)
+class NumstatEntry:
+    """Parsed per-file entry from `git diff --numstat -z`."""
+
+    path: str
+    added: int
+    deleted: int
+    is_binary: bool
+
+
+def diff_name_status(repo_root: Path, base: str) -> tuple[tuple[str, str], ...]:
+    """Return (status, normalized_path) pairs from `git diff <base> --name-status --no-renames -z`."""
+    result = run_git(
+        ["diff", base, "--name-status", "--no-renames", "-z"],
+        cwd=repo_root,
+    )
+    tokens = result.stdout.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries: list[tuple[str, str]] = []
+    for idx in range(0, len(tokens) - 1, 2):
+        status = tokens[idx]
+        path = normalize_path(tokens[idx + 1])
+        if path:
+            entries.append((status, path))
+    return tuple(entries)
+
+
+def diff_numstat(repo_root: Path, base: str) -> tuple[NumstatEntry, ...]:
+    """Return NumstatEntry items from `git diff <base> --numstat --no-renames -z`."""
+    result = run_git(
+        ["diff", base, "--numstat", "--no-renames", "-z"],
+        cwd=repo_root,
+    )
+    entries: list[NumstatEntry] = []
+    for record in result.stdout.split("\0"):
+        if not record:
+            continue
+        parts = record.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added_raw, deleted_raw, path_raw = parts
+        is_binary = added_raw == "-" or deleted_raw == "-"
+        added = 0 if is_binary else int(added_raw)
+        deleted = 0 if is_binary else int(deleted_raw)
+        entries.append(
+            NumstatEntry(
+                path=normalize_path(path_raw),
+                added=added,
+                deleted=deleted,
+                is_binary=is_binary,
+            )
+        )
+    return tuple(entries)
+
+
+def is_ancestor(repo_root: Path, ancestor: str, descendant: str = "HEAD") -> bool:
+    """Return True if ancestor is an ancestor of descendant."""
+    result = run_git(
+        ["merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo_root,
+        check=False,
+    )
+    if result.returncode == 0:
+        return True
+    if result.returncode in (1, 128):
+        return False
+    detail = result.stderr.strip() or f"git merge-base failed (exit {result.returncode})"
+    raise GitError(detail)
+
+
+def list_unstaged_changed_paths(repo_root: Path) -> tuple[str, ...]:
+    """Return normalized repo-relative paths modified in the working tree vs index."""
+    result = run_git(["diff", "--name-only", "--no-renames", "-z"], cwd=repo_root)
+    return tuple(
+        normalize_path(entry)
+        for entry in result.stdout.split("\0")
+        if entry
+    )
+
+
+def list_staged_changed_paths(repo_root: Path) -> tuple[str, ...]:
+    """Return normalized repo-relative paths staged in the index vs HEAD (or empty tree)."""
+    args = ["diff", "--cached", "--name-only", "--no-renames", "-z"]
+    if not has_head(repo_root):
+        args.append(EMPTY_TREE_SHA)
+    result = run_git(args, cwd=repo_root)
+    return tuple(
+        normalize_path(entry)
+        for entry in result.stdout.split("\0")
+        if entry
+    )
+
+
+def list_dirty_paths_vs_head(
+    repo_root: Path,
+    *,
+    ignore_verify: bool = True,
+) -> tuple[str, ...]:
+    """Return sorted union of working/staged changes vs HEAD and untracked non-ignored files."""
+    paths = (
+        set(list_changed_paths_vs_head(repo_root))
+        | set(list_staged_changed_paths(repo_root))
+        | set(list_untracked_files(repo_root))
+    )
+    if ignore_verify:
+        paths = {p for p in paths if not match_glob(p, ".verify/**")}
+    return tuple(sorted(paths))
+
+
+def git_diff_from_base(repo_root: Path, base: str) -> str:
+    """Return unified diff with standard context from base to working tree."""
+    return run_git(
+        ["diff", "--no-color", "--no-ext-diff", "--no-renames", base],
+        cwd=repo_root,
+    ).stdout

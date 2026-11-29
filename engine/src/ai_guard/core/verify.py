@@ -12,6 +12,8 @@ from pathlib import Path
 from ai_guard import __version__
 from ai_guard.core.fingerprint import compute_tree_fingerprint
 from ai_guard.core.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
+from ai_guard.core.gitutil import list_unstaged_changed_paths, list_untracked_files
+from ai_guard.core.globs import match_glob
 from ai_guard.core.guardrails import (
     Finding,
     check_repo,
@@ -19,6 +21,8 @@ from ai_guard.core.guardrails import (
     has_blocking_findings,
 )
 from ai_guard.core.policy import Policy
+from ai_guard.core.review import check_review_gate
+from ai_guard.core.spec_gate import run_task_gate
 from ai_guard.core.state import TaskState, load_state
 from ai_guard.stacks import Check, get_stack_checks
 
@@ -275,8 +279,9 @@ def run_verify(
 
     state = load_state(repo_root)
     task_findings: tuple[Finding, ...] = ()
-    if state.phase != "idle" and task_gate is not None:
-        task_findings = tuple(task_gate(repo_root, policy, state))
+    active_task_gate = run_task_gate if task_gate is None else task_gate
+    if state.phase != "idle":
+        task_findings = tuple(active_task_gate(repo_root, policy, state))
         if has_blocking_findings(task_findings):
             delete_report(repo_root)
             return VerifyResult(
@@ -367,6 +372,51 @@ def format_verify_result(result: VerifyResult) -> str:
     return "\n".join(sections)
 
 
+def _check_staged_clean_worktree(repo_root: Path) -> tuple[Finding, ...]:
+    leftover = set(list_unstaged_changed_paths(repo_root)) | set(
+        list_untracked_files(repo_root)
+    )
+    paths = sorted(p for p in leftover if not match_glob(p, ".verify/**"))
+    return tuple(
+        Finding(
+            rule="task-staged",
+            message="commit all changes in task mode",
+            path=path,
+        )
+        for path in paths
+    )
+
+
+def _check_report_attestation(
+    repo_root: Path,
+    expected_head: str,
+    expected_fp: str,
+) -> tuple[Finding, ...]:
+    rel = ".verify/REPORT.md"
+    target = report_path(repo_root)
+    if not target.is_file():
+        return (
+            Finding(
+                rule="report",
+                message="REPORT.md missing: run ai-guard verify",
+                path=rel,
+            ),
+        )
+    try:
+        report = read_report(repo_root)
+    except FrontmatterError as exc:
+        return (Finding(rule="report", message=f"invalid REPORT.md: {exc}", path=rel),)
+    if report.head != expected_head or report.fingerprint != expected_fp:
+        return (
+            Finding(
+                rule="report",
+                message="fingerprint mismatch: run ai-guard verify",
+                path=rel,
+            ),
+        )
+    return ()
+
+
 def run_staged_pipeline(
     repo_root: Path,
     policy: Policy,
@@ -374,7 +424,7 @@ def run_staged_pipeline(
     adapter_drift_check: AdapterDriftFn | None = None,
     runner: CommandRunner | None = None,
 ) -> StagedPipelineResult:
-    """Run the pre-commit pipeline in idle mode: guardrails, drift hook, fast checks."""
+    """Run the pre-commit pipeline in idle or task mode."""
     guardrail_findings = check_repo(repo_root, policy, mode="staged")
     if has_blocking_findings(guardrail_findings):
         return StagedPipelineResult(
@@ -387,8 +437,19 @@ def run_staged_pipeline(
     if adapter_drift_check is not None:
         drift_findings = tuple(adapter_drift_check(repo_root, policy))
         if drift_findings:
-            combined_findings = (*guardrail_findings, *drift_findings)
+            combined_findings = (*combined_findings, *drift_findings)
         if has_blocking_findings(combined_findings):
+            return StagedPipelineResult(
+                passed=False,
+                findings=combined_findings,
+                stack_result=None,
+            )
+
+    state = load_state(repo_root)
+    if state.phase != "idle":
+        clean_findings = _check_staged_clean_worktree(repo_root)
+        if clean_findings:
+            combined_findings = (*combined_findings, *clean_findings)
             return StagedPipelineResult(
                 passed=False,
                 findings=combined_findings,
@@ -401,8 +462,31 @@ def run_staged_pipeline(
         fast_only=True,
         runner=runner,
     )
+    if not stack_result.passed:
+        return StagedPipelineResult(
+            passed=False,
+            findings=combined_findings,
+            stack_result=stack_result,
+        )
+
+    if state.phase != "idle":
+        fp = compute_tree_fingerprint(repo_root)
+        report_findings = _check_report_attestation(repo_root, fp.head, fp.fingerprint)
+        if report_findings:
+            combined_findings = (*combined_findings, *report_findings)
+            if has_blocking_findings(combined_findings):
+                return StagedPipelineResult(
+                    passed=False,
+                    findings=combined_findings,
+                    stack_result=stack_result,
+                )
+        if state.tier == 2:
+            review_findings = check_review_gate(repo_root, state, fp.fingerprint)
+            if review_findings:
+                combined_findings = (*combined_findings, *review_findings)
+
     return StagedPipelineResult(
-        passed=stack_result.passed,
+        passed=not has_blocking_findings(combined_findings),
         findings=combined_findings,
         stack_result=stack_result,
     )

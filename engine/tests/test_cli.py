@@ -142,12 +142,6 @@ class CliSkeletonTests(unittest.TestCase):
         self,
     ) -> None:
         commands = [
-            ["task", "start", "docs/specs/a.md", "--executor", "openai/gpt"],
-            ["task", "start", "--micro"],
-            ["task", "review"],
-            ["task", "resume"],
-            ["task", "done", "--abort"],
-            ["task", "status"],
             ["adapters", "sync", "--check"],
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -326,6 +320,82 @@ class CliSkeletonTests(unittest.TestCase):
 
         self.assertEqual(code, cli.EXIT_INTERNAL)
         self.assertIn("boom", stderr)
+
+    def test_task_cli_error_codes_and_corrupt_abort_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            subprocess.run(
+                ["git", "config", "core.hooksPath", ".githooks"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "config", "commit.gpgsign", "false"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            _write_blueprint(root, {"protected_files": [], "stacks": []})
+            (root / "docs" / "specs").mkdir(parents=True)
+            (root / "docs" / "specs" / "draft.md").write_text(
+                "---\nstatus: DRAFT\ntier: 2\ntouch:\n  - +src/a.py\n---\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "specs" / "bad.md").write_text("bad", encoding="utf-8")
+            subprocess.run(
+                ["git", "add", "-A"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "commit", "-m", "initial"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # DRAFT spec -> exit 1
+            code, _out, err = _run_in_dir(root, ["task", "start", "docs/specs/draft.md"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("DRAFT", err)
+
+            # Invalid spec -> exit 3
+            code, _out, err = _run_in_dir(root, ["task", "start", "docs/specs/bad.md"])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("expected opening", err)
+
+            # Corrupt state.json -> exit 3 with abort hint; task done --abort -> exit 0
+            sfile = root / ".git" / "ai-guard" / "state.json"
+            sfile.parent.mkdir(parents=True, exist_ok=True)
+            sfile.write_text("{broken", encoding="utf-8")
+            code, _out, err = _run_in_dir(root, ["task", "status"])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("task done --abort", err)
+
+            code, out, _err = _run_in_dir(root, ["task", "done", "--abort"])
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertIn("idle", out)
 
 
 if __name__ == "__main__":

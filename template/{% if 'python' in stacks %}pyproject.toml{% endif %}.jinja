@@ -23,7 +23,18 @@ dev = [
 target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM"]
+select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM", "C90", "N", "ARG", "PLR"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR2004", "ARG"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 6
+max-branches = 12
+max-statements = 50
 
 [tool.pyright]
 pythonVersion = "3.10"
