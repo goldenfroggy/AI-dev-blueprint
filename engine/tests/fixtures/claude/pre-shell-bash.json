@@ -1,0 +1,17 @@
+{
+  "session_id": "22222222-2222-4222-8222-222222222222",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\D--work-demo\\22222222-2222-4222-8222-222222222222.jsonl",
+  "cwd": "D:\\work\\demo",
+  "prompt_id": "33333333-3333-4333-8333-333333333333",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo ok",
+    "description": "Chạy lệnh echo ok"
+  },
+  "tool_use_id": "call_004"
+}

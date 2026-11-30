@@ -1,0 +1,15 @@
+{
+  "session_id": "22222222-2222-4222-8222-222222222222",
+  "transcript_path": "C:\\Users\\dev\\.claude\\projects\\D--work-demo\\22222222-2222-4222-8222-222222222222.jsonl",
+  "cwd": "D:\\work\\demo",
+  "prompt_id": "33333333-3333-4333-8333-333333333333",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "high"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Done. Created src/demo/app.py and ran echo ok.",
+  "background_tasks": [],
+  "session_crons": []
+}

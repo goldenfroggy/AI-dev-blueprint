@@ -1,5 +1,5 @@
 ---
-status: DRAFT
+status: APPROVED
 tier: 2
 touch:
   - +engine/src/ai_guard/core/events.py
@@ -32,8 +32,8 @@ touch:
 
 **Out of scope:** `gemini_cli`, `codex`, `cursor` adapters (S6, separate specs); user-level harness permission settings (L3, documented only).
 
-> [!IMPORTANT]
-> Harness payload and output formats below come from current docs. Captured fixtures are authoritative. Before S4 implementation, confirm each contract and resolve open items 1–3 in ARCHITECTURE.md §14.
+> [!NOTE]
+> Claude Code and Antigravity payload fixtures were captured live in S4.0, and open items 1–3 in [ARCHITECTURE.md §14](../ARCHITECTURE.md#14-known-limitations-and-open-items) are resolved. Output blocking behavior is verified live in S4.8.
 
 ## 2. Data contracts
 
@@ -89,7 +89,7 @@ class Decision:
 
 `ai-guard hook HARNESS EVENT`:
 
-1. Read the stdin JSON. If `AI_GUARD_HOOK_RECORD=<dir>` is set, write the raw payload to `<dir>/<harness>-<event>-<timestamp>.json`.
+1. Read stdin explicitly as UTF-8 (`sys.stdin.buffer.read().decode("utf-8")`) so Windows console codepages (for example `cp1252`) do not mangle non-ASCII payloads, then parse JSON. If `AI_GUARD_HOOK_RECORD=<dir>` is set, write the raw payload to `<dir>/<harness>-<event>-<timestamp>.json`.
 2. `adapter.parse(event, payload)` → `Event` or `None`. `None` = not relevant → neutral output.
 3. Compatibility gate (engine-cli §2.5), then `rules` → `Decision`.
 4. `adapter.render(kind, decision)` → stdout. Exit 0.
@@ -138,7 +138,7 @@ Generated files:
 }
 ```
 
-Parse: `tool_name`; `tool_input.file_path` or `tool_input.notebook_path` (`PreEdit`, `PostEdit`); `tool_input.command` (`PreShell`); `cwd`; `stop_hook_active` → `loop_guard`.
+Parse: `hook_event_name`; `tool_name`; `tool_input.file_path` or `tool_input.notebook_path` (`PreEdit`, `PostEdit`); `tool_input.command` (`PreShell`); `cwd`; `stop_hook_active` → `loop_guard`. On `Stop`, non-empty `background_tasks` returns `None` (neutral).
 
 Render (exit 0):
 
@@ -164,10 +164,10 @@ Generated files:
 {
   "ai-guard": {
     "PreToolUse": [
-      {"matcher": "<shell and file-write tool names>", "hooks": [{"type": "command", "command": "ai-guard hook antigravity pre-tool", "timeout": 10}]}
+      {"matcher": "write_file|edit_file|run_command", "hooks": [{"type": "command", "command": "ai-guard hook antigravity pre-tool", "timeout": 10}]}
     ],
     "PostToolUse": [
-      {"matcher": "<file-write tool names>", "hooks": [{"type": "command", "command": "ai-guard hook antigravity post-tool", "timeout": 10}]}
+      {"matcher": "write_file|edit_file", "hooks": [{"type": "command", "command": "ai-guard hook antigravity post-tool", "timeout": 10}]}
     ],
     "Stop": [
       {"type": "command", "command": "ai-guard hook antigravity stop", "timeout": 30}
@@ -176,10 +176,10 @@ Generated files:
 }
 ```
 
-- The matcher starts as `*` while fixtures are captured. It is narrowed to the confirmed tool names before release.
+- Confirmed tool mapping from live captures: `write_file` → `PreEdit`/`PostEdit` (`toolCall.args.Path`), `edit_file` → `PreEdit`/`PostEdit` (`toolCall.args.Path`), `run_command` → `PreShell` (`toolCall.args.CommandLine`); unknown tools → `None`.
 - The hook process runs with its working directory set to `.agents/`. Use the payload `cwd` (fallback `workspacePaths[0]`) for the repo root.
 
-Parse: `hookEventName`; `toolCall.name` → `run_command` maps to `PreShell` with `toolCall.args.CommandLine`; file-write tools map to `PreEdit` with their path argument (table confirmed from fixtures; unknown tools → `None`); `Stop` `continuationActive` → `loop_guard`.
+Parse: `hookEventName`; `toolCall.name` and `toolCall.args` per the mapping above; `Stop` `continuationActive` → `loop_guard`. On `Stop`, return `None` (neutral) if `fullyIdle` is `false` or if `terminationReason` is present and not `"NO_TOOL_CALL"` (for example `USER_CANCELED` or `ERROR`).
 
 Render:
 
@@ -187,7 +187,7 @@ Render:
 | :--- | :--- | :--- |
 | PreEdit / PreShell | deny | `{"decision": "deny", "reason": reason}` |
 | PreEdit / PreShell | ask | `{"decision": "force_ask", "reason": reason}` |
-| PreEdit / PreShell | neutral | `{}` (open item 1: fall back to `{"decision": "ask"}` if `{}` is rejected) |
+| PreEdit / PreShell | neutral | empty (`""`) — returning `{}` causes Antigravity to fail-closed and deny the tool call |
 | PostEdit | any | `{}` (Antigravity `PostToolUse` cannot return feedback; findings surface at Stop and verify) |
 | Stop | deny | `{"decision": "continue", "reason": reason}` |
 | Stop | neutral | `{}` |
@@ -220,10 +220,11 @@ Prints `[ok|warn|fail] <check>: <detail>`. Every `[fail]` and `[warn]` item must
 
 - The payload has no `cwd` → use the process working directory; if that is not inside a repo → neutral and a warning.
 - A path outside the repo root in `PreEdit` → neutral (not our concern).
-- An absolute Windows path in the payload → made repo-relative with `/` separators.
+- An absolute Windows path in the payload → made repo-relative with `/` separators; relativization against `repo_root` must normalize Windows drive-letter casing (`d:\...` from Antigravity vs `D:\...` from Claude Code or `Path.resolve()`).
 - `MultiEdit` and similar multi-file payloads → every path is checked; any denied path denies the call.
 - The `PreShell` regex misses an obfuscated command → caught by the floor (pre-commit protected check, CI).
 - `Stop` loop: `loop_guard` true → allow, to avoid an infinite loop.
+- Antigravity `Stop` with `fullyIdle: false` or `terminationReason != "NO_TOOL_CALL"` → neutral (does not interrupt background tasks or user cancellation).
 
 ## 4. File Touch Map
 
@@ -248,7 +249,7 @@ See front-matter `touch`.
 2. `rules.py` `PreEdit` (reuses task-workflow), `PostEdit`, `Stop`.
 3. Hook entry: stdin/stdout plumbing, record mode, failure policy.
 4. Claude adapter `parse` / `render` against fixtures; `files()` snapshot.
-5. Capture live Antigravity fixtures; confirm tool names and the neutral output; then Antigravity adapter `parse` / `render` / `files()`.
+5. Antigravity adapter `parse` / `render` / `files()` against captured fixtures (including `fullyIdle: false` and empty-stdout neutral).
 6. `adapters sync` / `--check` / stale deletion; protected-set integration.
 7. `doctor` checks with injectable environment probes.
 8. Wire drift into `check --staged` (verify-attestation step 4) and Copier `_tasks`.
