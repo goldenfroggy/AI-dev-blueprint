@@ -265,6 +265,19 @@ class ParsePolicyTests(unittest.TestCase):
             parse_policy({**_minimal_payload(), "stacks": ["rust"]})
         self.assertIn("rust", str(ctx.exception))
 
+    def test_validates_harnesses_against_registry(self) -> None:
+        empty_harnesses = parse_policy({**_minimal_payload(), "harnesses": []})
+        self.assertEqual(empty_harnesses.harnesses, ())
+
+        all_known = parse_policy(
+            {**_minimal_payload(), "harnesses": ["generic", "claude", "antigravity"]}
+        )
+        self.assertEqual(all_known.harnesses, ("generic", "claude", "antigravity"))
+
+        with self.assertRaises(PolicyError) as ctx:
+            parse_policy({**_minimal_payload(), "harnesses": ["cursor"]})
+        self.assertIn("cursor", str(ctx.exception))
+
 
 class LoadPolicyTests(unittest.TestCase):
     def test_loads_from_repo_dir_and_explicit_file(self) -> None:
