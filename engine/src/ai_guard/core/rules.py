@@ -6,25 +6,14 @@ import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ai_guard.core.events import Decision, Event
-from ai_guard.core.fingerprint import compute_tree_fingerprint
-from ai_guard.core.frontmatter import FrontmatterError
-from ai_guard.core.gitutil import EMPTY_TREE_SHA, has_head, run_git
 from ai_guard.core.globs import match_any, match_glob, normalize_path
-from ai_guard.core.guardrails import (
-    AddedLine,
-    FileDiff,
-    format_finding,
-    get_protected_patterns,
-    has_blocking_findings,
-    parse_unified_diff,
-    scan_file_diffs,
-)
 from ai_guard.core.policy import Policy
-from ai_guard.core.spec_gate import load_spec, pre_edit_decision
-from ai_guard.core.state import load_state
-from ai_guard.core.verify import read_report, report_path
+
+if TYPE_CHECKING:
+    from ai_guard.core.guardrails import FileDiff
 
 _BINARY_SCAN_BYTES = 8000
 _SEGMENT_SEP = r"(?:^|[;&|]\s*)"
@@ -224,6 +213,9 @@ def evaluate_pre_edit(
     if not event.paths:
         return Decision("neutral")
 
+    from ai_guard.core.spec_gate import load_spec, pre_edit_decision
+    from ai_guard.core.state import load_state
+
     repo_root = Path(event.repo_root)
     state = load_state(repo_root)
     spec = (
@@ -270,6 +262,8 @@ def evaluate_pre_shell(
         return Decision("deny", bypass_reason)
 
     if _has_mutating_token(cmd):
+        from ai_guard.core.guardrails import get_protected_patterns
+
         protected_patterns = get_protected_patterns(policy, extra_protected=extra_protected)
         exact_extra = {normalize_path(p) for p in extra_protected if normalize_path(p)}
         tamper_target = _find_tampered_target(
@@ -308,6 +302,8 @@ def evaluate_pre_shell(
 
 
 def _read_untracked_diff(repo_root: Path, rel_path: str) -> FileDiff | None:
+    from ai_guard.core.guardrails import AddedLine, FileDiff
+
     full_path = repo_root / rel_path
     if not full_path.is_file():
         return None
@@ -342,6 +338,14 @@ def evaluate_post_edit(event: Event, policy: Policy) -> Decision:
 
     if not target_paths:
         return Decision("neutral")
+
+    from ai_guard.core.gitutil import EMPTY_TREE_SHA, has_head, run_git
+    from ai_guard.core.guardrails import (
+        format_finding,
+        has_blocking_findings,
+        parse_unified_diff,
+        scan_file_diffs,
+    )
 
     base = "HEAD" if has_head(repo_root) else EMPTY_TREE_SHA
     diff_result = run_git(
@@ -387,6 +391,11 @@ def evaluate_stop(
     warn: Callable[[str], None] | None = None,
 ) -> Decision:
     """Block finishing the execute phase until REPORT.md matches current fingerprint."""
+    from ai_guard.core.fingerprint import compute_tree_fingerprint
+    from ai_guard.core.frontmatter import FrontmatterError
+    from ai_guard.core.state import load_state
+    from ai_guard.core.verify import read_report, report_path
+
     repo_root = Path(event.repo_root)
     state = load_state(repo_root)
     if state.phase != "execute":

@@ -2,46 +2,20 @@
 
 from __future__ import annotations
 
-import argparse
+import json
+import os
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ai_guard import __version__
-from ai_guard.core.ci import format_ci_result, run_ci
-from ai_guard.core.gitutil import GitError, find_repo_root
-from ai_guard.core.guardrails import (
-    DiffMode,
-    check_repo,
-    format_findings,
-    has_blocking_findings,
-)
-from ai_guard.core.lock import (
-    format_lock_result,
-    format_status,
-    format_unlock_result,
-    get_lock_status,
-    lock_repo,
-    unlock_repo,
-)
 from ai_guard.core.policy import Policy, PolicyError, load_policy
-from ai_guard.core.spec_gate import SpecError
-from ai_guard.core.state import StateError
-from ai_guard.core.task import (
-    task_done,
-    task_resume,
-    task_review,
-    task_start,
-    task_status,
-)
-from ai_guard.core.verify import (
-    ToolMissingError,
-    format_staged_result,
-    format_verify_result,
-    run_staged_pipeline,
-    run_verify,
-)
 from ai_guard.core.version import satisfies
+
+if TYPE_CHECKING:
+    import argparse
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -50,6 +24,11 @@ EXIT_CONFIG = 3
 EXIT_INTERNAL = 4
 
 UNGATED_COMMANDS = frozenset({"doctor", "hook"})
+
+_SAFE_RECORD_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_PRE_EVENT_KEYS = frozenset(
+    {"preedit", "preshell", "pre-edit", "pre-shell", "pre-tool", "pretooluse"}
+)
 
 
 class CompatibilityError(ValueError):
@@ -84,6 +63,8 @@ def check_compatibility(
     engine_version: str | None = None,
 ) -> tuple[Path, Policy]:
     """Discover repo root, load policy, and verify engine version compatibility."""
+    from ai_guard.core.gitutil import find_repo_root
+
     repo_root = find_repo_root(cwd)
     policy = load_policy(repo_root)
     ver = __version__ if engine_version is None else engine_version
@@ -94,6 +75,8 @@ def check_compatibility(
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the ai-guard CLI argument parser."""
+    import argparse
+
     parser = argparse.ArgumentParser(prog="ai-guard")
     parser.add_argument(
         "--version",
@@ -155,95 +138,405 @@ def _command_label(args: argparse.Namespace) -> str:
     return str(args.command)
 
 
+def _is_pre_event(event_or_kind: str) -> bool:
+    return event_or_kind.strip().lower() in _PRE_EVENT_KEYS
+
+
+def _read_hook_stdin_utf8() -> str:
+    buffer = getattr(sys.stdin, "buffer", None)
+    if buffer is not None:
+        return buffer.read().decode("utf-8")
+    return sys.stdin.read()
+
+
+def _emit_hook_stdout(rendered: str) -> None:
+    if not rendered:
+        return
+    sys.stdout.write(rendered + "\n")
+    sys.stdout.flush()
+
+
+def _record_hook_payload(harness: str, event: str, raw_text: str) -> None:
+    record_dir = os.environ.get("AI_GUARD_HOOK_RECORD", "").strip()
+    if not record_dir:
+        return
+    from datetime import datetime, timezone
+
+    safe_harness = _SAFE_RECORD_TOKEN_RE.sub("_", harness.strip()) or "unknown"
+    safe_event = _SAFE_RECORD_TOKEN_RE.sub("_", event.strip()) or "unknown"
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    base_dir = Path(record_dir)
+    target = base_dir / f"{safe_harness}-{safe_event}-{timestamp}.json"
+    counter = 1
+    while target.exists():
+        target = base_dir / f"{safe_harness}-{safe_event}-{timestamp}-{counter}.json"
+        counter += 1
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(raw_text, encoding="utf-8")
+    except OSError as exc:
+        print(
+            f"ai-guard hook: failed to record payload to {target}: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _candidate_hook_cwd(payload: dict[str, object]) -> Path:
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return Path(raw_cwd.strip())
+    workspaces = payload.get("workspacePaths")
+    if isinstance(workspaces, list):
+        for entry in workspaces:
+            if isinstance(entry, str) and entry.strip():
+                return Path(entry.strip())
+    return Path.cwd()
+
+
+def _fast_find_repo_root(candidate_cwd: Path) -> Path | None:
+    if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
+        from ai_guard.core.gitutil import find_repo_root
+
+        return find_repo_root(candidate_cwd)
+    cur = candidate_cwd.resolve()
+    if ".git" in cur.parts:
+        from ai_guard.core.gitutil import find_repo_root
+
+        return find_repo_root(candidate_cwd)
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def run_hook(
+    harness: str,
+    event: str,
+    *,
+    engine_version: str | None = None,
+) -> int:
+    """Execute a harness hook event from UTF-8 stdin and always exit 0."""
+    from ai_guard.adapters import get_adapter
+    from ai_guard.core.events import Decision, Event
+
+    adapter = None
+    parsed: Event | None = None
+    try:
+        try:
+            raw_text = _read_hook_stdin_utf8()
+        except UnicodeDecodeError as exc:
+            try:
+                adapter = get_adapter(harness)
+            except KeyError:
+                print(
+                    f"ai-guard hook: unknown harness {harness!r} (run 'ai-guard doctor' to check the installation)",
+                    file=sys.stderr,
+                )
+                return EXIT_OK
+            if _is_pre_event(event):
+                _emit_hook_stdout(
+                    adapter.render(
+                        event,
+                        Decision(
+                            "deny",
+                            f"ai-guard internal error: invalid UTF-8 stdin: {exc} "
+                            "(run 'ai-guard doctor' to check the installation)",
+                        ),
+                    )
+                )
+            else:
+                print(f"ai-guard hook: invalid UTF-8 stdin: {exc}", file=sys.stderr)
+                _emit_hook_stdout(adapter.render(event, Decision("neutral")))
+            return EXIT_OK
+
+        _record_hook_payload(harness, event, raw_text)
+
+        try:
+            adapter = get_adapter(harness)
+        except KeyError:
+            print(
+                f"ai-guard hook: unknown harness {harness!r} (run 'ai-guard doctor' to check the installation)",
+                file=sys.stderr,
+            )
+            return EXIT_OK
+
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            detail = f"line {exc.lineno} column {exc.colno}: {exc.msg}"
+            if _is_pre_event(event):
+                _emit_hook_stdout(
+                    adapter.render(
+                        event,
+                        Decision(
+                            "deny",
+                            f"ai-guard internal error: invalid hook JSON payload ({detail}) "
+                            "(run 'ai-guard doctor' to check the installation)",
+                        ),
+                    )
+                )
+            else:
+                print(
+                    f"ai-guard hook: invalid hook JSON payload ({detail})",
+                    file=sys.stderr,
+                )
+                _emit_hook_stdout(adapter.render(event, Decision("neutral")))
+            return EXIT_OK
+
+        if not isinstance(payload, dict):
+            if _is_pre_event(event):
+                _emit_hook_stdout(
+                    adapter.render(
+                        event,
+                        Decision(
+                            "deny",
+                            "ai-guard internal error: hook payload must be a JSON object "
+                            "(run 'ai-guard doctor' to check the installation)",
+                        ),
+                    )
+                )
+            else:
+                print(
+                    "ai-guard hook: hook payload must be a JSON object",
+                    file=sys.stderr,
+                )
+                _emit_hook_stdout(adapter.render(event, Decision("neutral")))
+            return EXIT_OK
+
+        candidate_cwd = _candidate_hook_cwd(payload)
+        if not candidate_cwd.is_dir():
+            parsed = adapter.parse(event, payload)
+            kind = parsed.kind if parsed is not None else event
+            print(
+                f"ai-guard hook: repo_root {str(candidate_cwd)!r} is not a directory; returning neutral",
+                file=sys.stderr,
+            )
+            _emit_hook_stdout(adapter.render(kind, Decision("neutral")))
+            return EXIT_OK
+
+        try:
+            actual_repo_root = _fast_find_repo_root(candidate_cwd)
+        except RuntimeError as exc:
+            from ai_guard.core.gitutil import GitError
+
+            if not isinstance(exc, GitError):
+                raise
+            import shutil
+
+            parsed = adapter.parse(event, payload)
+            kind = parsed.kind if parsed is not None else event
+            if shutil.which("git") is None:
+                if _is_pre_event(kind):
+                    _emit_hook_stdout(
+                        adapter.render(
+                            kind,
+                            Decision(
+                                "deny",
+                                f"ai-guard internal error: {exc} (run 'ai-guard doctor' to check the installation)",
+                            ),
+                        )
+                    )
+                else:
+                    print(f"ai-guard hook: {exc}", file=sys.stderr)
+                    _emit_hook_stdout(adapter.render(kind, Decision("neutral")))
+                return EXIT_OK
+            print(f"ai-guard hook: {exc}; returning neutral", file=sys.stderr)
+            _emit_hook_stdout(adapter.render(kind, Decision("neutral")))
+            return EXIT_OK
+
+        if actual_repo_root is None:
+            parsed = adapter.parse(event, payload)
+            kind = parsed.kind if parsed is not None else event
+            print(
+                f"ai-guard hook: Not a git repository ({candidate_cwd}); returning neutral",
+                file=sys.stderr,
+            )
+            _emit_hook_stdout(adapter.render(kind, Decision("neutral")))
+            return EXIT_OK
+
+        parse_payload = dict(payload)
+        parse_payload["cwd"] = str(actual_repo_root)
+        parsed = adapter.parse(event, parse_payload)
+        if parsed is None:
+            _emit_hook_stdout(adapter.render(event, Decision("neutral")))
+            return EXIT_OK
+
+        try:
+            policy = load_policy(actual_repo_root)
+            ver = __version__ if engine_version is None else engine_version
+            if not satisfies(ver, policy.engine_range):
+                raise CompatibilityError(format_incompatibility_message(ver, policy))
+        except (CompatibilityError, PolicyError) as exc:
+            if parsed.kind in ("PreEdit", "PreShell"):
+                reason = (
+                    str(exc)
+                    if isinstance(exc, CompatibilityError)
+                    else f"{exc} (run 'ai-guard doctor' to check the configuration)"
+                )
+                _emit_hook_stdout(
+                    adapter.render(parsed.kind, Decision("deny", reason))
+                )
+            else:
+                print(f"ai-guard hook: {exc}", file=sys.stderr)
+                _emit_hook_stdout(adapter.render(parsed.kind, Decision("neutral")))
+            return EXIT_OK
+
+        from ai_guard.core.rules import evaluate_event
+
+        decision = evaluate_event(parsed, policy)
+        _emit_hook_stdout(adapter.render(parsed.kind, decision))
+        return EXIT_OK
+    except Exception as exc:
+        active_kind = parsed.kind if parsed is not None else event
+        if adapter is not None and _is_pre_event(active_kind):
+            _emit_hook_stdout(
+                adapter.render(
+                    active_kind,
+                    Decision(
+                        "deny",
+                        f"ai-guard internal error: {exc} (run 'ai-guard doctor' to check the installation)",
+                    ),
+                )
+            )
+        else:
+            print(
+                f"ai-guard hook: internal error ({active_kind}): {exc}",
+                file=sys.stderr,
+            )
+            if adapter is not None:
+                _emit_hook_stdout(adapter.render(active_kind, Decision("neutral")))
+        return EXIT_OK
+
+
 def _dispatch(
     args: argparse.Namespace,
     repo_root: Path | None,
     policy: Policy | None,
 ) -> int:
-    if args.command == "check":
-        assert repo_root is not None and policy is not None
-        if args.staged:
-            staged_res = run_staged_pipeline(repo_root, policy)
-            print(format_staged_result(staged_res))
-            return EXIT_OK if staged_res.passed else EXIT_FAIL
-        mode: DiffMode = "working" if args.working else "range"
-        findings = check_repo(
-            repo_root,
-            policy,
-            mode=mode,
-            diff_range=args.diff_range,
-        )
-        print(format_findings(findings))
-        return EXIT_FAIL if has_blocking_findings(findings) else EXIT_OK
+    if args.command == "hook":
+        return run_hook(args.harness, args.event)
 
-    if args.command == "verify":
-        assert repo_root is not None and policy is not None
-        verify_res = run_verify(
-            repo_root,
-            policy,
-            fast=args.fast,
-            no_report=args.no_report,
-            engine_version=__version__,
-        )
-        print(format_verify_result(verify_res))
-        return EXIT_OK if verify_res.passed else EXIT_FAIL
+    from ai_guard.core.spec_gate import SpecError
+    from ai_guard.core.state import StateError
+    from ai_guard.core.verify import ToolMissingError
 
-    if args.command == "ci":
-        assert repo_root is not None and policy is not None
-        ci_res = run_ci(repo_root, policy, base=args.base)
-        print(format_ci_result(ci_res))
-        return EXIT_OK if ci_res.passed else EXIT_FAIL
+    try:
+        if args.command == "check":
+            from ai_guard.core.guardrails import (
+                DiffMode,
+                check_repo,
+                format_findings,
+                has_blocking_findings,
+            )
+            from ai_guard.core.verify import format_staged_result, run_staged_pipeline
 
-    if args.command == "lock":
-        assert repo_root is not None and policy is not None
-        lock_res = lock_repo(repo_root, policy)
-        print(format_lock_result(lock_res))
-        for warning in lock_res.warnings:
-            print(warning, file=sys.stderr)
-        return EXIT_OK
-
-    if args.command == "unlock":
-        assert repo_root is not None and policy is not None
-        unlock_res = unlock_repo(repo_root, policy)
-        print(format_unlock_result(unlock_res))
-        return EXIT_OK
-
-    if args.command == "status":
-        assert repo_root is not None and policy is not None
-        repo_status = get_lock_status(repo_root, policy)
-        print(format_status(repo_status))
-        for warning in repo_status.warnings:
-            print(warning, file=sys.stderr)
-        return EXIT_OK
-
-    if args.command == "task":
-        assert repo_root is not None and policy is not None
-        if args.task_command == "start":
-            task_res = task_start(
+            assert repo_root is not None and policy is not None
+            if args.staged:
+                staged_res = run_staged_pipeline(repo_root, policy)
+                print(format_staged_result(staged_res))
+                return EXIT_OK if staged_res.passed else EXIT_FAIL
+            mode: DiffMode = "working" if args.working else "range"
+            findings = check_repo(
                 repo_root,
                 policy,
-                spec_path=args.spec,
-                micro=args.micro,
-                executor=args.executor,
-                cwd=Path.cwd(),
+                mode=mode,
+                diff_range=args.diff_range,
             )
-        elif args.task_command == "review":
-            task_res = task_review(repo_root)
-        elif args.task_command == "resume":
-            task_res = task_resume(repo_root)
-        elif args.task_command == "done":
-            task_res = task_done(repo_root, abort=args.abort)
-        elif args.task_command == "status":
-            task_res = task_status(repo_root)
-        else:  # pragma: no cover
-            print(f"ai-guard {_command_label(args)}: not implemented", file=sys.stderr)
-            return EXIT_USAGE
+            print(format_findings(findings))
+            return EXIT_FAIL if has_blocking_findings(findings) else EXIT_OK
 
-        for warning in task_res.warnings:
-            print(warning, file=sys.stderr)
-        stream = sys.stdout if task_res.passed else sys.stderr
-        print(task_res.message, file=stream)
-        return EXIT_OK if task_res.passed else EXIT_FAIL
+        if args.command == "verify":
+            from ai_guard.core.verify import format_verify_result, run_verify
+
+            assert repo_root is not None and policy is not None
+            verify_res = run_verify(
+                repo_root,
+                policy,
+                fast=args.fast,
+                no_report=args.no_report,
+                engine_version=__version__,
+            )
+            print(format_verify_result(verify_res))
+            return EXIT_OK if verify_res.passed else EXIT_FAIL
+
+        if args.command == "ci":
+            from ai_guard.core.ci import format_ci_result, run_ci
+
+            assert repo_root is not None and policy is not None
+            ci_res = run_ci(repo_root, policy, base=args.base)
+            print(format_ci_result(ci_res))
+            return EXIT_OK if ci_res.passed else EXIT_FAIL
+
+        if args.command == "lock":
+            from ai_guard.core.lock import format_lock_result, lock_repo
+
+            assert repo_root is not None and policy is not None
+            lock_res = lock_repo(repo_root, policy)
+            print(format_lock_result(lock_res))
+            for warning in lock_res.warnings:
+                print(warning, file=sys.stderr)
+            return EXIT_OK
+
+        if args.command == "unlock":
+            from ai_guard.core.lock import format_unlock_result, unlock_repo
+
+            assert repo_root is not None and policy is not None
+            unlock_res = unlock_repo(repo_root, policy)
+            print(format_unlock_result(unlock_res))
+            return EXIT_OK
+
+        if args.command == "status":
+            from ai_guard.core.lock import format_status, get_lock_status
+
+            assert repo_root is not None and policy is not None
+            repo_status = get_lock_status(repo_root, policy)
+            print(format_status(repo_status))
+            for warning in repo_status.warnings:
+                print(warning, file=sys.stderr)
+            return EXIT_OK
+
+        if args.command == "task":
+            from ai_guard.core.task import (
+                task_done,
+                task_resume,
+                task_review,
+                task_start,
+                task_status,
+            )
+
+            assert repo_root is not None and policy is not None
+            if args.task_command == "start":
+                task_res = task_start(
+                    repo_root,
+                    policy,
+                    spec_path=args.spec,
+                    micro=args.micro,
+                    executor=args.executor,
+                    cwd=Path.cwd(),
+                )
+            elif args.task_command == "review":
+                task_res = task_review(repo_root)
+            elif args.task_command == "resume":
+                task_res = task_resume(repo_root)
+            elif args.task_command == "done":
+                task_res = task_done(repo_root, abort=args.abort)
+            elif args.task_command == "status":
+                task_res = task_status(repo_root)
+            else:  # pragma: no cover
+                print(
+                    f"ai-guard {_command_label(args)}: not implemented",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+
+            for warning in task_res.warnings:
+                print(warning, file=sys.stderr)
+            stream = sys.stdout if task_res.passed else sys.stderr
+            print(task_res.message, file=stream)
+            return EXIT_OK if task_res.passed else EXIT_FAIL
+    except (SpecError, StateError, ToolMissingError) as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG
 
     print(f"ai-guard {_command_label(args)}: not implemented", file=sys.stderr)
     return EXIT_USAGE
@@ -251,9 +544,20 @@ def _dispatch(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ai-guard CLI."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if (
+        len(raw_argv) == 3
+        and raw_argv[0] == "hook"
+        and not raw_argv[1].startswith("-")
+        and not raw_argv[2].startswith("-")
+    ):
+        return run_hook(raw_argv[1], raw_argv[2])
+
+    from ai_guard.core.gitutil import GitError
+
     parser = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
     except SystemExit as exc:
         if isinstance(exc.code, int):
             return exc.code
@@ -280,9 +584,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         GitError,
         PolicyError,
         CompatibilityError,
-        SpecError,
-        StateError,
-        ToolMissingError,
     ) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG

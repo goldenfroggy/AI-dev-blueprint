@@ -7,12 +7,16 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from ai_guard import __version__, cli
+from ai_guard.core.state import TaskState, save_state
+
+_FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 def _init_git_repo(root: Path) -> None:
@@ -287,7 +291,6 @@ class CliSkeletonTests(unittest.TestCase):
         ungated = [
             ["doctor"],
             ["doctor", "--ci"],
-            ["hook", "claude", "PreToolUse"],
         ]
         with tempfile.TemporaryDirectory() as tmp:
             outside = Path(tmp)
@@ -396,6 +399,523 @@ class CliSkeletonTests(unittest.TestCase):
             code, out, _err = _run_in_dir(root, ["task", "done", "--abort"])
             self.assertEqual(code, cli.EXIT_OK)
             self.assertIn("idle", out)
+
+
+def _init_hook_repo(root: Path, *, blueprint_overrides: dict[str, object] | None = None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _init_git_repo(root)
+    for key, val in (
+        ("user.name", "Test User"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ):
+        subprocess.run(["git", "config", key, val], cwd=root, check=True, capture_output=True, text=True)
+    _write_blueprint(root, blueprint_overrides)
+    (root / "src" / "demo").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "demo" / "app.py").write_text(
+        "def greet() -> str:\n    return 'ok'\n", encoding="utf-8"
+    )
+    (root / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True, text=True)
+    return root
+
+
+def _load_hook_fixture(harness: str, name: str, repo_root: Path) -> bytes:
+    raw = json.loads((_FIXTURES_DIR / harness / name).read_text(encoding="utf-8"))
+    root_str = str(repo_root)
+
+    def _rewrite(obj: object) -> object:
+        if isinstance(obj, str):
+            for placeholder in (r"D:\work\demo", r"d:\work\demo"):
+                if obj.lower().startswith(placeholder.lower()):
+                    return root_str + obj[len(placeholder) :]
+            return obj
+        if isinstance(obj, list):
+            return [_rewrite(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _rewrite(v) for k, v in obj.items()}
+        return obj
+
+    return json.dumps(_rewrite(raw), ensure_ascii=False).encode("utf-8")
+
+
+def _run_hook_in_dir(
+    cwd: Path,
+    argv: list[str],
+    stdin_bytes: bytes,
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
+    fake_stdin = io.TextIOWrapper(io.BytesIO(stdin_bytes), encoding="cp1252")
+    env_ctx = mock.patch.dict(os.environ, env, clear=False) if env is not None else contextlib.nullcontext()
+    with env_ctx, mock.patch.object(sys, "stdin", fake_stdin):
+        return _run_in_dir(cwd, argv)
+
+
+class HookCliTests(unittest.TestCase):
+    def test_claude_fixtures_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "pre-edit"],
+                _load_hook_fixture("claude", "pre-edit-pyproject.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            parsed = json.loads(out)
+            self.assertEqual(parsed["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("ai-guard unlock", parsed["hookSpecificOutput"]["permissionDecisionReason"])
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "pre-edit"],
+                _load_hook_fixture("claude", "pre-edit-write.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "pre-shell"],
+                _load_hook_fixture("claude", "pre-shell-unlock.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "ask")
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "pre-shell"],
+                _load_hook_fixture("claude", "pre-shell-bash.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+
+            # PostEdit with added # noqa blocks and prints fix hint
+            (root / "src" / "demo" / "app.py").write_text(
+                "def greet() -> str:\n    return 'ok'  # noqa\n", encoding="utf-8"
+            )
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "post-edit"],
+                _load_hook_fixture("claude", "post-edit.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            post_out = json.loads(out)
+            self.assertEqual(post_out["decision"], "block")
+            self.assertIn("fix:", post_out["reason"])
+
+            # Stop in execute phase blocks; stop_hook_active=True allows with warning
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "stop"],
+                _load_hook_fixture("claude", "stop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out)["decision"], "block")
+            self.assertIn("ai-guard verify", json.loads(out)["reason"])
+
+            stop_loop_payload = json.loads(_load_hook_fixture("claude", "stop.json", root))
+            stop_loop_payload["stop_hook_active"] = True
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "claude", "stop"],
+                json.dumps(stop_loop_payload).encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertIn("loop_guard", err)
+
+    def test_antigravity_fixtures_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+            agents_dir = root / ".agents"
+            agents_dir.mkdir(exist_ok=True)
+
+            code, out, err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "pre-tool"],
+                _load_hook_fixture("antigravity", "pre-tool-edit-pyproject.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            deny_out = json.loads(out)
+            self.assertEqual(deny_out["decision"], "deny")
+            self.assertIn("ai-guard unlock", deny_out["reason"])
+
+            # Neutral PreToolUse MUST emit strictly empty stdout (""), never "{}"
+            code, out, err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "pre-tool"],
+                _load_hook_fixture("antigravity", "pre-tool-write-file.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+
+            code, out, err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "pre-tool"],
+                _load_hook_fixture("antigravity", "pre-tool-no-verify.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            nv_out = json.loads(out)
+            self.assertEqual(nv_out["decision"], "deny")
+            self.assertIn("ai-guard verify", nv_out["reason"])
+
+            ask_payload = {
+                "hookEventName": "PreToolUse",
+                "cwd": str(root),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ai-guard unlock"}},
+            }
+            code, out, _err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "pre-tool"],
+                json.dumps(ask_payload).encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out)["decision"], "force_ask")
+
+            unknown_payload = {
+                "hookEventName": "PreToolUse",
+                "cwd": str(root),
+                "toolCall": {"name": "read_file", "args": {"Path": str(root / "pyproject.toml")}},
+            }
+            code, out, _err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "pre-tool"],
+                json.dumps(unknown_payload).encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+
+            code, out, _err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "post-tool"],
+                _load_hook_fixture("antigravity", "post-tool-edit-file.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out), {})
+
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            code, out, _err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "stop"],
+                _load_hook_fixture("antigravity", "stop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out)["decision"], "continue")
+
+            code, out, _err = _run_hook_in_dir(
+                agents_dir,
+                ["hook", "antigravity", "stop"],
+                _load_hook_fixture("antigravity", "stop-not-idle.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out), {})
+
+    def test_utf8_stdin_over_cp1252_and_hook_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = _init_hook_repo(base / "repo")
+            record_dir = base / "recordings" / "nested"
+            payload = {
+                "hookEventName": "PreToolUse",
+                "cwd": str(root),
+                "lastUserInput": "Cập nhật cấu hình tiếng Việt",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": str(root / "pyproject.toml")},
+                },
+            }
+            raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "antigravity", "pre-tool"],
+                raw_bytes,
+                env={"AI_GUARD_HOOK_RECORD": str(record_dir)},
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads(out)["decision"], "deny")
+
+            recorded = list(record_dir.glob("antigravity-pre-tool-*.json"))
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0].read_text(encoding="utf-8"), raw_bytes.decode("utf-8"))
+
+            # Unwritable/invalid record path warns on stderr without breaking hook
+            blocking_file = base / "not-a-dir"
+            blocking_file.write_text("x", encoding="utf-8")
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "antigravity", "pre-tool"],
+                raw_bytes,
+                env={"AI_GUARD_HOOK_RECORD": str(blocking_file)},
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out)["decision"], "deny")
+            self.assertIn("failed to record payload", err)
+
+    def test_hook_compatibility_gate_per_event_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+            with mock.patch("ai_guard.cli.__version__", "0.2.0"):
+                code, out, _err = _run_hook_in_dir(
+                    root,
+                    ["hook", "claude", "pre-edit"],
+                    _load_hook_fixture("claude", "pre-edit-write.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                c_out = json.loads(out)
+                self.assertEqual(c_out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn("ai-guard 0.2.0 does not satisfy", c_out["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertIn("uv tool install --force", c_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+                code, out, _err = _run_hook_in_dir(
+                    root,
+                    ["hook", "antigravity", "pre-tool"],
+                    _load_hook_fixture("antigravity", "pre-tool-write-file.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                a_out = json.loads(out)
+                self.assertEqual(a_out["decision"], "deny")
+                self.assertIn("ai-guard 0.2.0 does not satisfy", a_out["reason"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "claude", "post-edit"],
+                    _load_hook_fixture("claude", "post-edit.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(out, "")
+                self.assertIn("ai-guard 0.2.0 does not satisfy", err)
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "antigravity", "stop"],
+                    _load_hook_fixture("antigravity", "stop.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(json.loads(out), {})
+                self.assertIn("ai-guard 0.2.0 does not satisfy", err)
+
+    def test_hook_edge_cases_and_failure_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+
+            # Outside git repo -> neutral + warning
+            outside_payload = {
+                "hookEventName": "PreToolUse",
+                "cwd": str(outside),
+                "toolCall": {"name": "write_file", "args": {"Path": str(outside / "a.py")}},
+            }
+            code, out, err = _run_hook_in_dir(
+                outside,
+                ["hook", "antigravity", "pre-tool"],
+                json.dumps(outside_payload).encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertTrue(err.strip())
+
+            # Unknown harness -> exit 0 + stderr warning
+            code, out, err = _run_hook_in_dir(
+                outside,
+                ["hook", "unknown_harness", "pre-edit"],
+                b"{}",
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertIn("unknown harness", err.lower())
+
+            # Generic adapter -> exit 0 + empty stdout
+            code, out, _err = _run_hook_in_dir(
+                outside,
+                ["hook", "generic", "pre-edit"],
+                b"{}",
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+
+            # Malformed JSON -> Pre* denies, Post*/Stop warns + neutral
+            code, out, _err = _run_hook_in_dir(
+                outside,
+                ["hook", "claude", "pre-edit"],
+                b"{broken",
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            bad_out = json.loads(out)
+            self.assertEqual(bad_out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("ai-guard internal error", bad_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+            code, out, err = _run_hook_in_dir(
+                outside,
+                ["hook", "antigravity", "stop"],
+                b"{broken",
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out), {})
+            self.assertIn("invalid hook json", err.lower())
+
+            # Missing .blueprint.json in git repo -> Pre* denies with doctor hint, Stop warns + neutral
+            bare_repo = base / "bare_repo"
+            bare_repo.mkdir()
+            _init_git_repo(bare_repo)
+            code, out, _err = _run_hook_in_dir(
+                bare_repo,
+                ["hook", "claude", "pre-edit"],
+                json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(bare_repo),
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": str(bare_repo / "a.py")},
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertIn("ai-guard doctor", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+
+            # Internal exception from evaluate_event -> Pre* denies, Stop warns + neutral
+            repo = _init_hook_repo(base / "valid_repo")
+            with mock.patch("ai_guard.core.rules.evaluate_event", side_effect=RuntimeError("boom")):
+                code, out, _err = _run_hook_in_dir(
+                    repo,
+                    ["hook", "antigravity", "pre-tool"],
+                    _load_hook_fixture("antigravity", "pre-tool-write-file.json", repo),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                exc_out = json.loads(out)
+                self.assertEqual(exc_out["decision"], "deny")
+                self.assertIn("ai-guard internal error: boom", exc_out["reason"])
+
+                code, out, err = _run_hook_in_dir(
+                    repo,
+                    ["hook", "claude", "stop"],
+                    _load_hook_fixture("claude", "stop.json", repo),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(out, "")
+                self.assertIn("boom", err)
+
+            # Subdirectory cwd resolves to repo root cleanly
+            sub_payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(repo / "src"),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(repo / "pyproject.toml")},
+            }
+            code, out, _err = _run_hook_in_dir(
+                repo / "src",
+                ["hook", "claude", "pre-edit"],
+                json.dumps(sub_payload).encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_subprocess_utf8_hook_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+            payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(root),
+                "prompt": "Kiểm tra tiếng Việt UTF-8",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(root / "pyproject.toml")},
+            }
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+            proc = subprocess.run(
+                [sys.executable, "-m", "ai_guard", "hook", "claude", "pre-edit"],
+                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                cwd=root,
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            out = json.loads(proc.stdout.decode("utf-8"))
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_pre_hooks_avoid_spawning_git_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+            with mock.patch(
+                "subprocess.run", side_effect=AssertionError("unexpected subprocess")
+            ):
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "antigravity", "pre-tool"],
+                    _load_hook_fixture("antigravity", "pre-tool-write-file.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "")
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "claude", "pre-edit"],
+                    _load_hook_fixture("claude", "pre-edit-pyproject.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny"
+                )
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "antigravity", "pre-tool"],
+                    _load_hook_fixture("antigravity", "pre-tool-no-verify.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out)["decision"], "deny")
+
+    def test_get_git_dir_worktree_gitfile_fast_path(self) -> None:
+        from ai_guard.core.gitutil import get_git_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wt = base / "wt"
+            wt.mkdir()
+            target_dir = base / "main" / ".git" / "worktrees" / "wt"
+            target_dir.mkdir(parents=True)
+            (wt / ".git").write_text(f"gitdir: {target_dir}\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch(
+                    "subprocess.run", side_effect=AssertionError("unexpected subprocess")
+                ),
+            ):
+                os.environ.pop("GIT_DIR", None)
+                self.assertEqual(get_git_dir(wt), target_dir.resolve())
+
+            rel_wt = base / "rel_wt"
+            rel_wt.mkdir()
+            rel_target = rel_wt / ".worktrees" / "wt2"
+            rel_target.mkdir(parents=True)
+            (rel_wt / ".git").write_text("gitdir: .worktrees/wt2\n", encoding="utf-8")
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch(
+                    "subprocess.run", side_effect=AssertionError("unexpected subprocess")
+                ),
+            ):
+                os.environ.pop("GIT_DIR", None)
+                self.assertEqual(get_git_dir(rel_wt), rel_target.resolve())
 
 
 if __name__ == "__main__":

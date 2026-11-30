@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -145,6 +146,24 @@ def git_diff(
 
 def get_git_dir(repo_root: Path) -> Path:
     """Return the resolved git directory for repo_root."""
+    if "GIT_DIR" not in os.environ:
+        dot_git = repo_root / ".git"
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            try:
+                first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            except (OSError, IndexError):
+                first_line = ""
+            if first_line.lower().startswith("gitdir:"):
+                raw_target = first_line[7:].strip()
+                if raw_target:
+                    target = Path(raw_target)
+                    if not target.is_absolute():
+                        target = repo_root / target
+                    if target.is_dir():
+                        return target.resolve()
+
     result = run_git(["rev-parse", "--git-dir"], cwd=repo_root)
     raw = result.stdout.strip()
     if not raw:

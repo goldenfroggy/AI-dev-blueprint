@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from ai_guard.core.frontmatter import FrontmatterError, parse_frontmatter
-from ai_guard.core.gitutil import (
-    diff_name_status,
-    diff_numstat,
-    is_ancestor,
-    list_untracked_files,
-)
 from ai_guard.core.globs import match_any, match_glob, normalize_path
 from ai_guard.core.guardrails import Finding, get_protected_patterns
 from ai_guard.core.policy import Policy
@@ -60,6 +53,8 @@ class PreEditDecision:
 
 def compute_file_sha256(path: Path) -> str:
     """Return the hex SHA-256 digest of a file's raw bytes."""
+    import hashlib
+
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError as exc:
@@ -105,7 +100,12 @@ def parse_spec(
         raise SpecError(f"{path}: 'tier' must be 2")
 
     touch = _parse_touch_rules(data.get("touch"), source=path)
-    digest = sha256 or hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if sha256:
+        digest = sha256
+    else:
+        import hashlib
+
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     return SpecData(
         path=normalize_path(path),
@@ -140,6 +140,8 @@ def load_spec(repo_root: Path, spec_rel_path: str) -> SpecData:
     except UnicodeDecodeError as exc:
         raise SpecError(f"{norm}: spec must be valid UTF-8: {exc}") from exc
 
+    import hashlib
+
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
     return parse_spec(text, path=norm, sha256=sha256)
 
@@ -163,7 +165,11 @@ def is_path_in_touch_scope(
 
 
 def _ancestry_notice(repo_root: Path, base: str | None) -> list[Finding]:
-    if not base or is_ancestor(repo_root, base, "HEAD"):
+    if not base:
+        return []
+    from ai_guard.core.gitutil import is_ancestor
+
+    if is_ancestor(repo_root, base, "HEAD"):
         return []
     return [
         Finding(
@@ -222,6 +228,8 @@ def check_spec_gate(repo_root: Path, state: TaskState) -> tuple[Finding, ...]:
         if spec_modified:
             return tuple(findings)
         raise
+
+    from ai_guard.core.gitutil import diff_name_status, list_untracked_files
 
     changed: dict[str, str] = {}
     for status, path in diff_name_status(repo_root, state.base):
@@ -282,6 +290,8 @@ def check_tier1_budget(
         raise StateError(
             "Active Tier 1 state missing base commit (run 'ai-guard task done --abort' to reset)"
         )
+
+    from ai_guard.core.gitutil import diff_numstat, list_untracked_files
 
     findings = _ancestry_notice(repo_root, state.base)
     numstat_entries = diff_numstat(repo_root, state.base)

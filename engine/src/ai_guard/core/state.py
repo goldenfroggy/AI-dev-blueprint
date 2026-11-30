@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -121,6 +120,8 @@ def load_state(repo_root: Path) -> TaskState:
 
 def save_state(repo_root: Path, state: TaskState) -> Path:
     """Atomically write TaskState to state.json and return its path."""
+    import tempfile
+
     path = state_path(repo_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(asdict(state), indent=2) + "\n"
