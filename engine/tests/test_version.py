@@ -32,7 +32,9 @@ class ParseVersionTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(parse_version(raw), (0, 1, 0))
 
-        self.assertEqual(parse_version(__version__), (0, 1, 0))
+        parsed = parse_version(__version__)
+        self.assertEqual(len(parsed), 3)
+        self.assertGreaterEqual(parsed, (0, 1, 0))
 
     def test_rejects_invalid_versions(self) -> None:
         invalid = (

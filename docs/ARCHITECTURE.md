@@ -227,7 +227,10 @@ Resolved in S4.0:
 2. Antigravity tool names and argument keys confirmed from live captures: `write_file` (`args.Path`), `edit_file` (`args.Path`), `run_command` (`args.CommandLine`). `Stop` also fires with `fullyIdle: false` when a tool backgrounds, so non-idle or non-`NO_TOOL_CALL` stops return neutral.
 3. Claude Code `PreToolUse` (`Write`, `Edit`, `Bash`), `PostToolUse`, and `Stop` (`stop_hook_active`, `background_tasks`) payloads confirmed from live CLI captures; output contracts (`hookSpecificOutput.permissionDecision`, `{"decision": "block", "reason": ...}`) confirmed against official docs (live block verification in S4.8).
 
-Open items (resolve during S5 and S6):
+Resolved in S5.0:
 
-4. CI access to the blueprint repo if it is private.
+4. Blueprint repository (`goldenfroggy/AI-guard`) switched to public so generated project CI workflows install `ai-guard` from git tags without authentication tokens.
+
+Open items (resolve during S6):
+
 5. Hook and permission capabilities of Gemini CLI, Codex CLI and Cursor.
