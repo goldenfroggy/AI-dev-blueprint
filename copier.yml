@@ -6,6 +6,7 @@ _tasks:
   - "git config core.hooksPath .githooks"
   - command: "uv sync"
     when: "{{ 'python' in stacks }}"
+  - "ai-guard adapters sync"
   - command: "ai-guard lock"
     when: "{{ _copier_operation == 'copy' }}"
 

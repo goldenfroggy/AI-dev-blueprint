@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -10,19 +12,26 @@ from pathlib import Path
 
 from ai_guard.adapters import (
     ADAPTER_REGISTRY,
+    DRIFT_FIX_HINT,
     KNOWN_HARNESSES,
+    check_adapter_drift,
     enabled_owned_paths,
     get_adapter,
+    sync_adapters,
 )
 from ai_guard.adapters.antigravity import AntigravityAdapter
 from ai_guard.adapters.base import GENERATED_MARKER, relativize_repo_path
 from ai_guard.adapters.claude import ClaudeAdapter
 from ai_guard.adapters.generic import GenericAdapter
+from ai_guard.core.ci import format_ci_result, run_ci
 from ai_guard.core.events import Decision, Event
 from ai_guard.core.frontmatter import parse_frontmatter
-from ai_guard.core.policy import Policy, parse_policy
+from ai_guard.core.guardrails import check_repo, format_findings, has_blocking_findings
+from ai_guard.core.lock import get_lock_status, is_file_writable, lock_repo, unlock_repo
+from ai_guard.core.policy import Policy, load_policy, parse_policy
 from ai_guard.core.rules import evaluate_event
-from ai_guard.core.state import TaskState, save_state
+from ai_guard.core.state import TaskState, save_state, set_unlocked
+from ai_guard.core.verify import format_staged_result, run_staged_pipeline
 
 _FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
@@ -45,7 +54,29 @@ def _policy(harnesses: list[str] | None = None) -> Policy:
     )
 
 
-def _init_repo(root: Path) -> Path:
+def _make_tree_writable(root: Path) -> None:
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            try:
+                os.chmod(path, 0o644)
+            except OSError:
+                pass
+
+
+def _write_blueprint_file(root: Path, harnesses: list[str] | None = None) -> Policy:
+    data = {
+        "schema_version": 1,
+        "engine": ">=0.1,<0.2",
+        "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+        "stacks": ["python"],
+        "harnesses": harnesses if harnesses is not None else ["claude", "antigravity"],
+        "protected_files": ["pyproject.toml", ".githooks/*", "docs/prompts/*"],
+    }
+    (root / ".blueprint.json").write_text(json.dumps(data), encoding="utf-8")
+    return load_policy(root)
+
+
+def _init_repo(root: Path, *, set_hooks: bool = False) -> Path:
     subprocess.run(["git", "init"], cwd=root, capture_output=True, check=True)
     subprocess.run(
         ["git", "config", "user.email", "test@example.com"],
@@ -59,10 +90,23 @@ def _init_repo(root: Path) -> Path:
         capture_output=True,
         check=True,
     )
+    subprocess.run(
+        ["git", "config", "commit.gpgsign", "false"],
+        cwd=root,
+        capture_output=True,
+        check=True,
+    )
+    if set_hooks:
+        subprocess.run(
+            ["git", "config", "core.hooksPath", ".githooks"],
+            cwd=root,
+            capture_output=True,
+            check=True,
+        )
     (root / "src" / "demo").mkdir(parents=True, exist_ok=True)
     (root / "src" / "demo" / "app.py").write_text("def greet() -> str:\n    return 'a'\n", encoding="utf-8")
     (root / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
-    (root / ".blueprint.json").write_text("{}\n", encoding="utf-8")
+    _write_blueprint_file(root)
     subprocess.run(["git", "add", "-A"], cwd=root, capture_output=True, check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=root, capture_output=True, check=True)
     return root
@@ -462,6 +506,221 @@ class AntigravityAdapterTests(unittest.TestCase):
             },
         )
         self.assertIsNone(unknown)
+
+
+class AdapterSyncDriftAndProtectionTests(unittest.TestCase):
+    def test_sync_idempotence_drift_and_newline_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root, set_hooks=True)
+            policy = load_policy(root)
+
+            missing = check_adapter_drift(root, policy)
+            self.assertTrue(has_blocking_findings(missing))
+            self.assertIn("CLAUDE.md", {f.path for f in missing})
+            self.assertTrue(all(f.hint == DRIFT_FIX_HINT for f in missing))
+
+            first = sync_adapters(root, policy)
+            self.assertTrue(first.passed)
+            self.assertEqual(len(first.written), 9)
+            self.assertEqual(first.unchanged, ())
+            self.assertEqual(first.deleted, ())
+            self.assertEqual(check_adapter_drift(root, policy), ())
+
+            second = sync_adapters(root, policy)
+            self.assertTrue(second.passed)
+            self.assertEqual(second.written, ())
+            self.assertEqual(len(second.unchanged), 9)
+
+            # CRLF in generated file is tolerated by newline-normalized --check
+            claude_md = root / "CLAUDE.md"
+            lf_content = claude_md.read_text(encoding="utf-8")
+            claude_md.write_bytes(lf_content.replace("\n", "\r\n").encode("utf-8"))
+            self.assertEqual(check_adapter_drift(root, policy), ())
+
+            # Manual edit triggers drift with actionable fix hint
+            claude_md.write_text(lf_content + "\nmanual edit\n", encoding="utf-8")
+            drifted = check_adapter_drift(root, policy)
+            self.assertEqual([f.path for f in drifted], ["CLAUDE.md"])
+            rendered = format_findings(drifted)
+            self.assertIn("CLAUDE.md", rendered)
+            self.assertIn("fix: run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock'", rendered)
+
+    def test_sync_deletes_stale_files_and_prunes_empty_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root, set_hooks=True)
+            both_policy = load_policy(root)
+            self.assertTrue(sync_adapters(root, both_policy).passed)
+            self.assertTrue((root / "CLAUDE.md").is_file())
+            self.assertTrue((root / ".claude" / "settings.json").is_file())
+            self.assertTrue((root / ".agents" / "hooks.json").is_file())
+
+            antigravity_only = _write_blueprint_file(root, harnesses=["antigravity"])
+            drift = check_adapter_drift(root, antigravity_only)
+            self.assertEqual(
+                {f.path for f in drift},
+                set(ClaudeAdapter().owned_paths()),
+            )
+            self.assertTrue(all("stale" in f.message for f in drift))
+
+            synced = sync_adapters(root, antigravity_only)
+            self.assertTrue(synced.passed)
+            self.assertEqual(set(synced.deleted), set(ClaudeAdapter().owned_paths()))
+            self.assertFalse((root / "CLAUDE.md").exists())
+            self.assertFalse((root / ".claude").exists())
+            self.assertTrue((root / ".agents" / "hooks.json").is_file())
+            self.assertEqual(check_adapter_drift(root, antigravity_only), ())
+
+    def test_sync_refuses_readonly_targets_and_stale_files_without_partial_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                _init_repo(root, set_hooks=True)
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                lock_res = lock_repo(root, policy)
+                self.assertIn("CLAUDE.md", lock_res.locked_files)
+                self.assertIn(".agents/hooks.json", lock_res.locked_files)
+
+                # Tamper-free status check before sync failure
+                res = sync_adapters(root, policy)
+                self.assertFalse(res.passed)
+                self.assertEqual(res.written, ())
+                self.assertTrue(
+                    any("CLAUDE.md is read-only; run 'ai-guard unlock'" in err for err in res.errors)
+                )
+
+                # Removing claude while CLAUDE.md is locked must also refuse before deleting anything
+                os.chmod(root / ".blueprint.json", stat.S_IREAD | stat.S_IWRITE)
+                ag_only = _write_blueprint_file(root, harnesses=["antigravity"])
+                stale_res = sync_adapters(root, ag_only)
+                self.assertFalse(stale_res.passed)
+                self.assertEqual(stale_res.deleted, ())
+                self.assertTrue((root / "CLAUDE.md").is_file())
+                self.assertTrue((root / ".claude" / "settings.json").is_file())
+                self.assertTrue(
+                    any("CLAUDE.md is read-only; run 'ai-guard unlock'" in err for err in stale_res.errors)
+                )
+            finally:
+                _make_tree_writable(root)
+
+    def test_protected_set_and_lock_cover_enabled_adapter_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                _init_repo(root, set_hooks=True)
+                policy = load_policy(root)
+                # Before sync: missing adapter files must NOT pollute unmatched_patterns
+                pre_status = get_lock_status(root, policy)
+                self.assertEqual(
+                    pre_status.unmatched_patterns,
+                    (".githooks/*", "docs/prompts/*"),
+                )
+
+                self.assertTrue(sync_adapters(root, policy).passed)
+                subprocess.run(["git", "add", "-A"], cwd=root, capture_output=True, check=True)
+                subprocess.run(["git", "commit", "-m", "add adapters"], cwd=root, capture_output=True, check=True)
+
+                lock_res = lock_repo(root, policy)
+                self.assertEqual(lock_res.unmatched_patterns, (".githooks/*", "docs/prompts/*"))
+                for owned in enabled_owned_paths(policy.harnesses):
+                    self.assertIn(owned, lock_res.locked_files)
+                    self.assertFalse(is_file_writable(root / owned))
+
+                status = get_lock_status(root, policy)
+                status_paths = {item.path: item for item in status.files}
+                self.assertIn("CLAUDE.md", status_paths)
+                self.assertFalse(status_paths["CLAUDE.md"].writable)
+                self.assertFalse(status_paths["CLAUDE.md"].expected_writable)
+
+                # Editing a synced adapter file while locked fails working and staged checks
+                os.chmod(root / "CLAUDE.md", stat.S_IREAD | stat.S_IWRITE)
+                (root / "CLAUDE.md").write_text("edited\n", encoding="utf-8")
+                working = check_repo(root, policy, mode="working")
+                self.assertEqual(
+                    [(f.path, f.rule, f.message) for f in working],
+                    [("CLAUDE.md", "protected", "modified while locked")],
+                )
+
+                subprocess.run(["git", "add", "CLAUDE.md"], cwd=root, capture_output=True, check=True)
+                staged = check_repo(root, policy, mode="staged")
+                self.assertEqual(
+                    [(f.path, f.rule, f.message) for f in staged],
+                    [("CLAUDE.md", "protected", "modified while locked")],
+                )
+
+                # Unlock allows protected edit and makes adapter files writable again
+                unlock_res = unlock_repo(root, policy)
+                self.assertIn("CLAUDE.md", unlock_res.unlocked_files)
+                self.assertTrue(is_file_writable(root / "CLAUDE.md"))
+                self.assertEqual(check_repo(root, policy, mode="staged"), ())
+
+                subprocess.run(["git", "commit", "-m", "edit claude"], cwd=root, capture_output=True, check=True)
+                set_unlocked(root, False)
+                range_findings = check_repo(root, policy, mode="range", diff_range="HEAD~1...HEAD")
+                self.assertFalse(has_blocking_findings(range_findings))
+                self.assertEqual(
+                    [(f.path, f.rule, f.notice) for f in range_findings],
+                    [("CLAUDE.md", "protected", True)],
+                )
+            finally:
+                _make_tree_writable(root)
+
+    def test_staged_and_ci_pipelines_wire_default_adapter_drift_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                _init_repo(root, set_hooks=True)
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                subprocess.run(["git", "add", "-A"], cwd=root, capture_output=True, check=True)
+                subprocess.run(["git", "commit", "-m", "add adapters"], cwd=root, capture_output=True, check=True)
+                base_sha = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+
+                # Unlock and commit a manual drift to CLAUDE.md -> both staged and ci fail on [adapter-drift]
+                set_unlocked(root, True)
+                (root / "CLAUDE.md").write_text("drifted\n", encoding="utf-8")
+                subprocess.run(["git", "add", "CLAUDE.md"], cwd=root, capture_output=True, check=True)
+
+                runner_calls = 0
+
+                def spy_runner(_argv: object, _cwd: Path) -> tuple[int, str]:
+                    nonlocal runner_calls
+                    runner_calls += 1
+                    return 0, "ok"
+
+                staged_fail = run_staged_pipeline(root, policy, runner=spy_runner)
+                self.assertFalse(staged_fail.passed)
+                self.assertIsNone(staged_fail.stack_result)
+                self.assertEqual(runner_calls, 0)
+                staged_out = format_staged_result(staged_fail)
+                self.assertIn("[adapter-drift]", staged_out)
+                self.assertIn("fix: run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock'", staged_out)
+
+                subprocess.run(["git", "commit", "-m", "drifted commit"], cwd=root, capture_output=True, check=True)
+                ci_fail = run_ci(root, policy, base=base_sha, runner=spy_runner)
+                self.assertFalse(ci_fail.passed)
+                ci_out = format_ci_result(ci_fail)
+                self.assertIn("[adapter-drift]", ci_out)
+                self.assertIn("fix: run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock'", ci_out)
+
+                # Re-sync and commit -> staged and ci both pass
+                self.assertTrue(sync_adapters(root, policy).passed)
+                subprocess.run(["git", "add", "CLAUDE.md"], cwd=root, capture_output=True, check=True)
+                staged_ok = run_staged_pipeline(root, policy, runner=spy_runner)
+                self.assertTrue(staged_ok.passed)
+                subprocess.run(["git", "commit", "-m", "re-sync"], cwd=root, capture_output=True, check=True)
+                ci_ok = run_ci(root, policy, base=base_sha, runner=spy_runner)
+                self.assertTrue(ci_ok.passed)
+            finally:
+                _make_tree_writable(root)
 
 
 if __name__ == "__main__":

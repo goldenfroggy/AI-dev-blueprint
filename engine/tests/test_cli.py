@@ -142,21 +142,33 @@ class CliSkeletonTests(unittest.TestCase):
                     self.assertEqual(stderr, "")
                     self.assertIn("0 findings (0 allowed)", stdout)
 
-    def test_unimplemented_gated_commands_pass_gate_and_return_not_implemented(
-        self,
-    ) -> None:
-        commands = [
-            ["adapters", "sync", "--check"],
-        ]
+    def test_adapters_sync_and_check_execute_through_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_git_repo(root)
-            _write_blueprint(root)
-            for argv in commands:
-                with self.subTest(argv=argv):
-                    code, _stdout, stderr = _run_in_dir(root, argv)
-                    self.assertEqual(code, cli.EXIT_USAGE)
-                    self.assertIn("not implemented", stderr)
+            _write_blueprint(root, {"harnesses": ["claude"]})
+
+            code, stdout, stderr = _run_in_dir(root, ["adapters", "sync", "--check"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertEqual(stderr, "")
+            self.assertIn("[adapter-drift]", stdout)
+            self.assertIn("CLAUDE.md", stdout)
+            self.assertIn("fix:", stdout)
+
+            code, stdout, stderr = _run_in_dir(root, ["adapters", "sync"])
+            self.assertEqual(code, cli.EXIT_OK, stderr)
+            self.assertIn("written", stdout)
+            self.assertTrue((root / "CLAUDE.md").is_file())
+            self.assertTrue((root / ".claude" / "settings.json").is_file())
+
+            code, stdout, stderr = _run_in_dir(root, ["adapters", "sync", "--check"])
+            self.assertEqual(code, cli.EXIT_OK, stderr)
+            self.assertIn("Adapters in sync", stdout)
+
+            with mock.patch("ai_guard.cli.__version__", "0.2.0"):
+                code, _stdout, stderr = _run_in_dir(root, ["adapters", "sync", "--check"])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("does not satisfy engine range", stderr)
 
     def test_s1_gated_commands_execute_through_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,7 +181,7 @@ class CliSkeletonTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            _write_blueprint(root, {"stacks": []})
+            _write_blueprint(root, {"stacks": [], "harnesses": []})
             (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
             try:
                 for argv in (

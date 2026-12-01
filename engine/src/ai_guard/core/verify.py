@@ -460,16 +460,20 @@ def run_staged_pipeline(
         )
 
     combined_findings: tuple[Finding, ...] = guardrail_findings
-    if adapter_drift_check is not None:
+    if adapter_drift_check is None:
+        from ai_guard.adapters import check_adapter_drift
+
+        drift_findings = tuple(check_adapter_drift(repo_root, policy))
+    else:
         drift_findings = tuple(adapter_drift_check(repo_root, policy))
-        if drift_findings:
-            combined_findings = (*combined_findings, *drift_findings)
-        if has_blocking_findings(combined_findings):
-            return StagedPipelineResult(
-                passed=False,
-                findings=combined_findings,
-                stack_result=None,
-            )
+    if drift_findings:
+        combined_findings = (*combined_findings, *drift_findings)
+    if has_blocking_findings(combined_findings):
+        return StagedPipelineResult(
+            passed=False,
+            findings=combined_findings,
+            stack_result=None,
+        )
 
     state = load_state(repo_root)
     if state.phase != "idle":

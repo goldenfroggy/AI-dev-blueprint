@@ -75,11 +75,12 @@ def run_ci(
     step_summary_path: Path | None = None,
 ) -> CiResult:
     """Run CI floor checks: adapter drift hook, range guardrails, and all stack checks."""
-    drift_findings = (
-        tuple(adapter_drift_check(repo_root, policy))
-        if adapter_drift_check is not None
-        else ()
-    )
+    if adapter_drift_check is None:
+        from ai_guard.adapters import check_adapter_drift
+
+        drift_findings = tuple(check_adapter_drift(repo_root, policy))
+    else:
+        drift_findings = tuple(adapter_drift_check(repo_root, policy))
 
     diff_range = build_ci_diff_range(base)
     if range_checker is None:

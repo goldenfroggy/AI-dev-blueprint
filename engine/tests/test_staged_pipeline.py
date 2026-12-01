@@ -47,7 +47,7 @@ def _write_blueprint(root: Path) -> Policy:
         "engine": ">=0.1,<0.2",
         "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
         "stacks": ["python"],
-        "harnesses": ["antigravity", "claude"],
+        "harnesses": [],
         "protected_files": [".blueprint.json", "pyproject.toml"],
     }
     (root / ".blueprint.json").write_text(json.dumps(data), encoding="utf-8")

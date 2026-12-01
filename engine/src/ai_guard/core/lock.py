@@ -8,7 +8,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from ai_guard.core.guardrails import expand_protected_files, get_protected_patterns
+from ai_guard.core.guardrails import (
+    expand_protected_files,
+    get_adapter_protected_paths,
+    get_protected_patterns,
+)
 from ai_guard.core.policy import Policy
 from ai_guard.core.state import TaskState, load_state, set_unlocked
 
@@ -150,7 +154,7 @@ def lock_repo(
     matched, unmatched = expand_protected_files(
         repo_root,
         get_protected_patterns(policy, extra_protected=extra_protected),
-        extra_files=extra_protected,
+        extra_files=get_adapter_protected_paths(policy, extra_protected),
     )
 
     still_writable: list[str] = []
@@ -200,7 +204,7 @@ def unlock_repo(
     matched, unmatched = expand_protected_files(
         repo_root,
         get_protected_patterns(policy, extra_protected=extra_protected),
-        extra_files=extra_protected,
+        extra_files=get_adapter_protected_paths(policy, extra_protected),
     )
 
     for rel in matched:
@@ -235,7 +239,7 @@ def get_lock_status(
     matched, unmatched = expand_protected_files(
         repo_root,
         get_protected_patterns(policy, extra_protected=extra_protected),
-        extra_files=extra_protected,
+        extra_files=get_adapter_protected_paths(policy, extra_protected),
     )
 
     files = tuple(

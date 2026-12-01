@@ -392,6 +392,23 @@ def scan_repo(
     )
 
 
+def get_adapter_protected_paths(
+    policy: Policy,
+    extra_protected: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Return deduplicated normalized owned paths for enabled harnesses plus extra_protected."""
+    from ai_guard.adapters import enabled_owned_paths
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in (*enabled_owned_paths(policy.harnesses), *extra_protected):
+        norm = normalize_path(raw)
+        if norm and norm not in seen:
+            ordered.append(norm)
+            seen.add(norm)
+    return tuple(ordered)
+
+
 def get_protected_patterns(
     policy: Policy,
     *,
@@ -601,6 +618,7 @@ def check_repo(
     )
     repo_has_head = has_head(repo_root) if mode in ("working", "staged") else True
 
+    adapter_extra = get_adapter_protected_paths(policy, extra_protected)
     findings.extend(
         check_protected_files(
             file_diffs,
@@ -608,7 +626,7 @@ def check_repo(
             mode=mode,
             unlocked=is_unlocked,
             repo_has_head=repo_has_head,
-            extra_protected=extra_protected,
+            extra_protected=adapter_extra,
         )
     )
 

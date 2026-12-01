@@ -534,6 +534,31 @@ def _dispatch(
             stream = sys.stdout if task_res.passed else sys.stderr
             print(task_res.message, file=stream)
             return EXIT_OK if task_res.passed else EXIT_FAIL
+
+        if args.command == "adapters" and args.adapters_command == "sync":
+            from ai_guard.adapters import (
+                check_adapter_drift,
+                desired_adapter_files,
+                format_sync_result,
+                sync_adapters,
+            )
+            from ai_guard.core.guardrails import format_findings, has_blocking_findings
+
+            assert repo_root is not None and policy is not None
+            if args.check:
+                drift = check_adapter_drift(repo_root, policy)
+                if has_blocking_findings(drift):
+                    print(format_findings(drift))
+                    return EXIT_FAIL
+                count = len(desired_adapter_files(policy))
+                print(f"Adapters in sync ({count} file(s)).")
+                return EXIT_OK
+            sync_res = sync_adapters(repo_root, policy)
+            if sync_res.passed:
+                print(format_sync_result(sync_res))
+                return EXIT_OK
+            print(format_sync_result(sync_res), file=sys.stderr)
+            return EXIT_FAIL
     except (SpecError, StateError, ToolMissingError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
