@@ -50,7 +50,8 @@ jobs:
           test "$hooks_path" = ".githooks"
           ai-guard verify
           test -f .verify/REPORT.md
-          uv run python -c "import os, stat; p = 'pyproject.toml'; m = stat.S_IMODE(os.stat(p).st_mode); assert (not (m & stat.S_IWRITE)) if os.name == 'nt' else (not (m & 0o222)), oct(m)"
+          test -f .copier-answers.yml
+          uv run python -c "import os, stat; [(_ for _ in ()).throw(AssertionError(f'{p}: {oct(m)}')) for p in ('pyproject.toml', '.copier-answers.yml') for m in [stat.S_IMODE(os.stat(p).st_mode)] if ((m & stat.S_IWRITE) if os.name == 'nt' else (m & 0o222))]"
           git config user.name "Smoke CI"
           git config user.email "smoke@example.com"
           git config commit.gpgsign false

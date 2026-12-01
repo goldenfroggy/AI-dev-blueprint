@@ -68,6 +68,7 @@ enable_ci:
 
 ```text
 template/
+├── {{ _copier_conf.answers_file }}.jinja  # Copier answers file (.copier-answers.yml) for `copier update`
 ├── .blueprint.json.jinja
 ├── .gitattributes                  # "* text=auto eol=lf"
 ├── .gitignore.jinja                # .verify/ + per-stack ignores
@@ -147,7 +148,7 @@ See front-matter `touch`.
 
 ## 5. Acceptance criteria
 
-- **Given** `copier copy --trust --defaults --data project_name=demo <blueprint> demo`, **then** in `demo`: `git config core.hooksPath` = `.githooks`; protected files are read-only; `ai-guard verify` is green and writes `REPORT.md`.
+- **Given** `copier copy --trust --defaults --data project_name=demo <blueprint> demo`, **then** in `demo`: `git config core.hooksPath` = `.githooks`; `.copier-answers.yml` is rendered and included among the read-only protected files; `ai-guard verify` is green and writes `REPORT.md`.
 - `AGENTS.md` has fewer than 120 lines.
 - Asking a harness *"What is the workflow for a Tier 2 feature and when are you allowed to write code?"* returns an answer consistent with `AGENTS.md`.
 - **Given** `stacks` without `python`, **then** no Python files are rendered.
