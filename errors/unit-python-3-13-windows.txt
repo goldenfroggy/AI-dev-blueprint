@@ -1,0 +1,290 @@
+Run python -m unittest discover -s engine/tests -t engine -v
+test_generic_adapter (tests.test_adapters.AdapterRegistryAndBaseTests.test_generic_adapter) ... ok
+test_registry_and_helpers (tests.test_adapters.AdapterRegistryAndBaseTests.test_registry_and_helpers) ... ok
+test_relativize_repo_path_cross_platform (tests.test_adapters.AdapterRegistryAndBaseTests.test_relativize_repo_path_cross_platform) ... ok
+test_protected_set_and_lock_cover_enabled_adapter_files (tests.test_adapters.AdapterSyncDriftAndProtectionTests.test_protected_set_and_lock_cover_enabled_adapter_files) ... ok
+test_staged_and_ci_pipelines_wire_default_adapter_drift_check (tests.test_adapters.AdapterSyncDriftAndProtectionTests.test_staged_and_ci_pipelines_wire_default_adapter_drift_check) ... ok
+test_sync_deletes_stale_files_and_prunes_empty_dirs (tests.test_adapters.AdapterSyncDriftAndProtectionTests.test_sync_deletes_stale_files_and_prunes_empty_dirs) ... ok
+test_sync_idempotence_drift_and_newline_normalization (tests.test_adapters.AdapterSyncDriftAndProtectionTests.test_sync_idempotence_drift_and_newline_normalization) ... ok
+test_sync_refuses_readonly_targets_and_stale_files_without_partial_writes (tests.test_adapters.AdapterSyncDriftAndProtectionTests.test_sync_refuses_readonly_targets_and_stale_files_without_partial_writes) ... ok
+test_generated_files_snapshot_and_parity_with_claude_skills (tests.test_adapters.AntigravityAdapterTests.test_generated_files_snapshot_and_parity_with_claude_skills) ... ok
+test_parse_and_render_against_all_antigravity_fixtures (tests.test_adapters.AntigravityAdapterTests.test_parse_and_render_against_all_antigravity_fixtures) ... ok
+test_workspace_paths_fallback_and_unknown_tool (tests.test_adapters.AntigravityAdapterTests.test_workspace_paths_fallback_and_unknown_tool) ... ok
+test_generated_files_snapshot_and_determinism (tests.test_adapters.ClaudeAdapterTests.test_generated_files_snapshot_and_determinism) ... ok
+test_parse_and_render_against_all_claude_fixtures (tests.test_adapters.ClaudeAdapterTests.test_parse_and_render_against_all_claude_fixtures) ... ok
+test_parse_multiedit_and_notebook_edit (tests.test_adapters.ClaudeAdapterTests.test_parse_multiedit_and_notebook_edit) ... ok
+test_diff_range_uses_two_dot_for_empty_tree_and_three_dot_for_refs (tests.test_ci.CiTests.test_diff_range_uses_two_dot_for_empty_tree_and_three_dot_for_refs) ... ok
+test_empty_tree_base_scans_whole_tree_runs_all_checks_without_hooks_or_report (tests.test_ci.CiTests.test_empty_tree_base_scans_whole_tree_runs_all_checks_without_hooks_or_report) ... ok
+test_missing_base_ref_raises_git_error_and_cli_exits_three (tests.test_ci.CiTests.test_missing_base_ref_raises_git_error_and_cli_exits_three) ... ok
+test_pr_with_noqa_fails_and_protected_only_passes_with_summary (tests.test_ci.CiTests.test_pr_with_noqa_fails_and_protected_only_passes_with_summary) ... ok
+test_step_aggregation_with_stubbed_drift_range_and_stack (tests.test_ci.CiTests.test_step_aggregation_with_stubbed_drift_range_and_stack) ... ok
+test_adapters_sync_and_check_execute_through_cli (tests.test_cli.CliSkeletonTests.test_adapters_sync_and_check_execute_through_cli) ... ok
+test_compatibility_gate_failure_returns_three_with_install_hint (tests.test_cli.CliSkeletonTests.test_compatibility_gate_failure_returns_three_with_install_hint) ... ok
+test_compatibility_gate_passes_for_matching_versions_from_subdir (tests.test_cli.CliSkeletonTests.test_compatibility_gate_passes_for_matching_versions_from_subdir) ... ok
+test_config_and_repo_errors_return_three (tests.test_cli.CliSkeletonTests.test_config_and_repo_errors_return_three) ... ok
+test_install_hint_adds_git_plus_only_when_missing (tests.test_cli.CliSkeletonTests.test_install_hint_adds_git_plus_only_when_missing) ... ok
+test_internal_error_returns_four (tests.test_cli.CliSkeletonTests.test_internal_error_returns_four) ... ok
+test_s1_gated_commands_execute_through_cli (tests.test_cli.CliSkeletonTests.test_s1_gated_commands_execute_through_cli) ... ok
+test_task_cli_error_codes_and_corrupt_abort_recovery (tests.test_cli.CliSkeletonTests.test_task_cli_error_codes_and_corrupt_abort_recovery) ... ok
+test_ungated_commands_skip_gate (tests.test_cli.CliSkeletonTests.test_ungated_commands_skip_gate) ... ok
+test_usage_errors_return_exit_two (tests.test_cli.CliSkeletonTests.test_usage_errors_return_exit_two) ... ok
+test_verify_cli_passes_fails_and_handles_missing_uv (tests.test_cli.CliSkeletonTests.test_verify_cli_passes_fails_and_handles_missing_uv) ... ok
+test_version_outside_repo_returns_zero (tests.test_cli.CliSkeletonTests.test_version_outside_repo_returns_zero) ... ok
+test_find_repo_root_from_nested_subdirectory (tests.test_cli.GitUtilTests.test_find_repo_root_from_nested_subdirectory) ... ok
+test_find_repo_root_outside_git_repo_raises (tests.test_cli.GitUtilTests.test_find_repo_root_outside_git_repo_raises) ... ok
+test_find_repo_root_when_git_missing_raises (tests.test_cli.GitUtilTests.test_find_repo_root_when_git_missing_raises) ... ok
+test_antigravity_fixtures_end_to_end (tests.test_cli.HookCliTests.test_antigravity_fixtures_end_to_end) ... ERROR
+test_claude_fixtures_end_to_end (tests.test_cli.HookCliTests.test_claude_fixtures_end_to_end) ... ERROR
+test_get_git_dir_worktree_gitfile_fast_path (tests.test_cli.HookCliTests.test_get_git_dir_worktree_gitfile_fast_path) ... ok
+test_hook_compatibility_gate_per_event_kind (tests.test_cli.HookCliTests.test_hook_compatibility_gate_per_event_kind) ... ERROR
+test_hook_edge_cases_and_failure_policy (tests.test_cli.HookCliTests.test_hook_edge_cases_and_failure_policy) ... ERROR
+test_pre_hooks_avoid_spawning_git_subprocess (tests.test_cli.HookCliTests.test_pre_hooks_avoid_spawning_git_subprocess) ... ERROR
+test_subprocess_utf8_hook_invocation (tests.test_cli.HookCliTests.test_subprocess_utf8_hook_invocation) ... ERROR
+test_utf8_stdin_over_cp1252_and_hook_recording (tests.test_cli.HookCliTests.test_utf8_stdin_over_cp1252_and_hook_recording) ... ERROR
+test_hashes_all_existing_files_in_one_process (tests.test_fingerprint.FingerprintTests.test_hashes_all_existing_files_in_one_process) ... ok
+test_no_head_uses_zero_sha_and_is_staging_stable (tests.test_fingerprint.FingerprintTests.test_no_head_uses_zero_sha_and_is_staging_stable) ... ok
+test_staging_stability_edits_untracked_deletions_and_ignores (tests.test_fingerprint.FingerprintTests.test_staging_stability_edits_untracked_deletions_and_ignores) ... ok
+test_dump_rejects_invalid_key (tests.test_frontmatter.ParseFrontmatterTests.test_dump_rejects_invalid_key) ... ok
+test_dump_round_trip (tests.test_frontmatter.ParseFrontmatterTests.test_dump_round_trip) ... ok
+test_handles_crlf_line_endings (tests.test_frontmatter.ParseFrontmatterTests.test_handles_crlf_line_endings) ... ok
+test_parses_empty_list_key (tests.test_frontmatter.ParseFrontmatterTests.test_parses_empty_list_key) ... ok
+test_parses_scalars_lists_comments_and_body (tests.test_frontmatter.ParseFrontmatterTests.test_parses_scalars_lists_comments_and_body) ... ok
+test_rejects_invalid_frontmatter (tests.test_frontmatter.ParseFrontmatterTests.test_rejects_invalid_frontmatter) ... ok
+test_matching_is_case_sensitive (tests.test_globs.CaseSensitivityTests.test_matching_is_case_sensitive) ... ok
+test_exact_match_and_anchoring (tests.test_globs.LiteralAndAnchoringTests.test_exact_match_and_anchoring) ... ok
+test_regex_metacharacters_are_escaped_literally (tests.test_globs.LiteralAndAnchoringTests.test_regex_metacharacters_are_escaped_literally) ... ok
+test_empty_pattern_raises_value_error (tests.test_globs.MatchAnyAndValidationTests.test_empty_pattern_raises_value_error) ... ok
+test_match_any_cases (tests.test_globs.MatchAnyAndValidationTests.test_match_any_cases) ... ok
+test_normalizes_separators_and_dot_slash_prefixes (tests.test_globs.NormalizePathTests.test_normalizes_separators_and_dot_slash_prefixes) ... ok
+test_multiple_question_marks (tests.test_globs.QuestionMarkTests.test_multiple_question_marks) ... ok
+test_question_mark_matches_one_non_slash_char (tests.test_globs.QuestionMarkTests.test_question_mark_matches_one_non_slash_char) ... ok
+test_blueprint_globs (tests.test_globs.RealisticPathsAndNormalizationTests.test_blueprint_globs) ... ok
+test_unicode_and_spaces (tests.test_globs.RealisticPathsAndNormalizationTests.test_unicode_and_spaces) ... ok
+test_windows_backslashes (tests.test_globs.RealisticPathsAndNormalizationTests.test_windows_backslashes) ... ok
+test_bare_double_star (tests.test_globs.RecursiveDoubleStarTests.test_bare_double_star) ... ok
+test_consecutive_double_stars_are_collapsed (tests.test_globs.RecursiveDoubleStarTests.test_consecutive_double_stars_are_collapsed) ... ok
+test_leading_double_star (tests.test_globs.RecursiveDoubleStarTests.test_leading_double_star) ... ok
+test_middle_double_star (tests.test_globs.RecursiveDoubleStarTests.test_middle_double_star) ... ok
+test_multiple_double_stars (tests.test_globs.RecursiveDoubleStarTests.test_multiple_double_stars) ... ok
+test_non_standalone_double_star_acts_as_single_segment_star (tests.test_globs.RecursiveDoubleStarTests.test_non_standalone_double_star_acts_as_single_segment_star) ... ok
+test_surrounded_double_stars (tests.test_globs.RecursiveDoubleStarTests.test_surrounded_double_stars) ... ok
+test_trailing_double_star (tests.test_globs.RecursiveDoubleStarTests.test_trailing_double_star) ... ok
+test_bare_star (tests.test_globs.SingleSegmentStarTests.test_bare_star) ... ok
+test_directory_wildcard_matches_single_segment_only (tests.test_globs.SingleSegmentStarTests.test_directory_wildcard_matches_single_segment_only) ... ok
+test_extension_glob_within_root (tests.test_globs.SingleSegmentStarTests.test_extension_glob_within_root) ... ok
+test_inline_star (tests.test_globs.SingleSegmentStarTests.test_inline_star) ... ok
+test_middle_wildcard_segment (tests.test_globs.SingleSegmentStarTests.test_middle_wildcard_segment) ... ok
+test_format_finding_renders_fix_hint_only_for_blocking_findings (tests.test_guardrails.FormatFindingsTests.test_format_finding_renders_fix_hint_only_for_blocking_findings) ... ok
+test_format_matches_spec_examples (tests.test_guardrails.FormatFindingsTests.test_format_matches_spec_examples) ... ok
+test_format_singular_and_allowed (tests.test_guardrails.FormatFindingsTests.test_format_singular_and_allowed) ... ok
+test_cli_exits_three_on_unknown_guardrail_allow_pattern (tests.test_guardrails.GitIntegrationTests.test_cli_exits_three_on_unknown_guardrail_allow_pattern) ... ok
+test_staged_and_range_modes_and_rename (tests.test_guardrails.GitIntegrationTests.test_staged_and_range_modes_and_rename) ... ok
+test_working_and_staged_without_head (tests.test_guardrails.GitIntegrationTests.test_working_and_staged_without_head) ... ok
+test_working_mode_with_head_scans_modified_and_untracked (tests.test_guardrails.GitIntegrationTests.test_working_mode_with_head_scans_modified_and_untracked) ... ok
+test_inline_edge_cases_crlf_empty_quoted_and_ambiguous_b_slash (tests.test_guardrails.ParseUnifiedDiffTests.test_inline_edge_cases_crlf_empty_quoted_and_ambiguous_b_slash) ... ok
+test_parses_basic_u0_fixture (tests.test_guardrails.ParseUnifiedDiffTests.test_parses_basic_u0_fixture) ... ok
+test_parses_tricky_edge_cases_fixture (tests.test_guardrails.ParseUnifiedDiffTests.test_parses_tricky_edge_cases_fixture) ... ok
+test_all_patterns_fixture_hits_every_catalog_rule_and_skips_near_misses (tests.test_guardrails.PatternCatalogAndScanTests.test_all_patterns_fixture_hits_every_catalog_rule_and_skips_near_misses) ... ok
+test_allow_rules_suppress_matching_path_and_pattern_only (tests.test_guardrails.PatternCatalogAndScanTests.test_allow_rules_suppress_matching_path_and_pattern_only) ... ok
+test_catalog_contains_exact_ten_patterns_and_categories (tests.test_guardrails.PatternCatalogAndScanTests.test_catalog_contains_exact_ten_patterns_and_categories) ... ok
+test_multiple_patterns_on_single_line_each_reported (tests.test_guardrails.PatternCatalogAndScanTests.test_multiple_patterns_on_single_line_each_reported) ... ok
+test_removed_lines_and_outside_source_dirs_ignored (tests.test_guardrails.PatternCatalogAndScanTests.test_removed_lines_and_outside_source_dirs_ignored) ... ok
+test_unknown_allow_pattern_raises_policy_error (tests.test_guardrails.PatternCatalogAndScanTests.test_unknown_allow_pattern_raises_policy_error) ... ok
+test_check_range_invalid_ref_returns_exit_three (tests.test_guardrails.ProtectedAndFloorGuardsTests.test_check_range_invalid_ref_returns_exit_three) ... ok
+test_expand_protected_files_handles_globs_extra_dirs_and_unmatched (tests.test_guardrails.ProtectedAndFloorGuardsTests.test_expand_protected_files_handles_globs_extra_dirs_and_unmatched) ... ok
+test_hooks_path_guard_across_modes (tests.test_guardrails.ProtectedAndFloorGuardsTests.test_hooks_path_guard_across_modes) ... ok
+test_protected_files_detected_across_modes_and_unlock_states (tests.test_guardrails.ProtectedAndFloorGuardsTests.test_protected_files_detected_across_modes_and_unlock_states) ... ok
+test_rename_of_protected_file_detected (tests.test_guardrails.ProtectedAndFloorGuardsTests.test_rename_of_protected_file_detected) ... ok
+test_verify_staging_guard_only_runs_in_staged_mode (tests.test_guardrails.ProtectedAndFloorGuardsTests.test_verify_staging_guard_only_runs_in_staged_mode) ... ok
+test_wsl_and_root_warnings_with_injected_proc_files (tests.test_lock.EnvironmentWarningsTests.test_wsl_and_root_warnings_with_injected_proc_files) ... ok
+test_lock_and_unlock_real_permissions_and_idempotence (tests.test_lock.LockAndUnlockTests.test_lock_and_unlock_real_permissions_and_idempotence) ... ok
+test_posix_chmod_math_preserves_exec_bit (tests.test_lock.LockAndUnlockTests.test_posix_chmod_math_preserves_exec_bit) ... ok
+test_unmatched_globs_deleted_file_and_directories_skipped_with_notice (tests.test_lock.LockAndUnlockTests.test_unmatched_globs_deleted_file_and_directories_skipped_with_notice) ... ok
+test_invalid_state_raises_state_error_and_cli_exits_three (tests.test_lock.StateTests.test_invalid_state_raises_state_error_and_cli_exits_three) ... ok
+test_missing_state_returns_idle_and_locked_defaults (tests.test_lock.StateTests.test_missing_state_returns_idle_and_locked_defaults) ... ok
+test_reset_state_preserves_lock_when_valid_and_recovers_from_corrupt (tests.test_lock.StateTests.test_reset_state_preserves_lock_when_valid_and_recovers_from_corrupt) ... ok
+test_save_load_roundtrip_and_set_unlocked_preserves_task_fields (tests.test_lock.StateTests.test_save_load_roundtrip_and_set_unlocked_preserves_task_fields) ... ok
+test_status_formatting_and_cli_roundtrip_from_subdir (tests.test_lock.StatusAndCliTests.test_status_formatting_and_cli_roundtrip_from_subdir) ... ok
+test_invalid_json_reports_line_and_column (tests.test_policy.LoadPolicyTests.test_invalid_json_reports_line_and_column) ... ok
+test_loads_from_repo_dir_and_explicit_file (tests.test_policy.LoadPolicyTests.test_loads_from_repo_dir_and_explicit_file) ... ok
+test_loads_read_only_policy_file (tests.test_policy.LoadPolicyTests.test_loads_read_only_policy_file) ... ok
+test_missing_file_raises_policy_error (tests.test_policy.LoadPolicyTests.test_missing_file_raises_policy_error) ... ok
+test_applies_defaults_and_implicit_blueprint_json (tests.test_policy.ParsePolicyTests.test_applies_defaults_and_implicit_blueprint_json) ... ok
+test_checks_schema_version_before_unknown_keys (tests.test_policy.ParsePolicyTests.test_checks_schema_version_before_unknown_keys) ... ok
+test_does_not_duplicate_blueprint_json_in_protected_files (tests.test_policy.ParsePolicyTests.test_does_not_duplicate_blueprint_json_in_protected_files) ... ok
+test_normalizes_backslashes_in_glob_paths (tests.test_policy.ParsePolicyTests.test_normalizes_backslashes_in_glob_paths) ... ok
+test_parses_full_valid_policy (tests.test_policy.ParsePolicyTests.test_parses_full_valid_policy) ... ok
+test_rejects_invalid_engine_range (tests.test_policy.ParsePolicyTests.test_rejects_invalid_engine_range) ... ok
+test_rejects_invalid_field_types_and_values (tests.test_policy.ParsePolicyTests.test_rejects_invalid_field_types_and_values) ... ok
+test_rejects_missing_required_keys (tests.test_policy.ParsePolicyTests.test_rejects_missing_required_keys) ... ok
+test_rejects_non_object_root (tests.test_policy.ParsePolicyTests.test_rejects_non_object_root) ... ok
+test_rejects_schema_version_errors (tests.test_policy.ParsePolicyTests.test_rejects_schema_version_errors) ... ok
+test_rejects_unknown_guardrail_allow_pattern (tests.test_policy.ParsePolicyTests.test_rejects_unknown_guardrail_allow_pattern) ... ok
+test_rejects_unknown_key (tests.test_policy.ParsePolicyTests.test_rejects_unknown_key) ... ok
+test_validates_harnesses_against_registry (tests.test_policy.ParsePolicyTests.test_validates_harnesses_against_registry) ... ok
+test_validates_stacks_against_registry (tests.test_policy.ParsePolicyTests.test_validates_stacks_against_registry) ... ok
+test_extract_vendor (tests.test_review.ReviewTests.test_extract_vendor) ... ok
+test_review_verdict_parsing_and_gate_checks (tests.test_review.ReviewTests.test_review_verdict_parsing_and_gate_checks) ... ok
+test_write_review_bundle_with_and_without_prompt_and_backticks (tests.test_review.ReviewTests.test_write_review_bundle_with_and_without_prompt_and_backticks) ... ok
+test_event_and_decision_defaults (tests.test_rules.EventsTypesTests.test_event_and_decision_defaults) ... ok
+test_pre_events_fail_closed_and_post_stop_fail_open_with_warning (tests.test_rules.FailurePolicyTests.test_pre_events_fail_closed_and_post_stop_fail_open_with_warning) ... ok
+test_post_edit_scans_tracked_untracked_allow_and_non_source (tests.test_rules.PostEditAndStopRulesTests.test_post_edit_scans_tracked_untracked_allow_and_non_source) ... ok
+test_stop_rules_and_loop_guard (tests.test_rules.PostEditAndStopRulesTests.test_stop_rules_and_loop_guard) ... ok
+test_pre_edit_locked_unlocked_adapter_and_outside_repo (tests.test_rules.PreEditRulesTests.test_pre_edit_locked_unlocked_adapter_and_outside_repo) ... ok
+test_pre_edit_tier2_scope_spec_immutability_and_review_phase (tests.test_rules.PreEditRulesTests.test_pre_edit_tier2_scope_spec_immutability_and_review_phase) ... ok
+test_bypass_commands_are_denied_with_actionable_fix (tests.test_rules.PreShellRulesTests.test_bypass_commands_are_denied_with_actionable_fix) ... ok
+test_non_bypass_git_commands_do_not_false_positive_as_bypass (tests.test_rules.PreShellRulesTests.test_non_bypass_git_commands_do_not_false_positive_as_bypass) ... ok
+test_project_deny_extra_and_human_only_priority (tests.test_rules.PreShellRulesTests.test_project_deny_extra_and_human_only_priority) ... ok
+test_read_only_and_normal_source_mutations_are_neutral (tests.test_rules.PreShellRulesTests.test_read_only_and_normal_source_mutations_are_neutral) ... ok
+test_tamper_commands_are_denied_with_actionable_fix (tests.test_rules.PreShellRulesTests.test_tamper_commands_are_denied_with_actionable_fix) ... ok
+test_pre_edit_rules_across_phases_and_tiers (tests.test_spec_gate.PreEditDecisionTests.test_pre_edit_rules_across_phases_and_tiers) ... ok
+test_approved_spec_modified_and_branch_switch_notice (tests.test_spec_gate.SpecGateTests.test_approved_spec_modified_and_branch_switch_notice) ... ok
+test_touch_scope_plus_prefix_and_mid_task_commit (tests.test_spec_gate.SpecGateTests.test_touch_scope_plus_prefix_and_mid_task_commit) ... ok
+test_invalid_spec_frontmatter_raises_spec_error (tests.test_spec_gate.SpecParseTests.test_invalid_spec_frontmatter_raises_spec_error) ... ok
+test_valid_approved_and_draft_specs (tests.test_spec_gate.SpecParseTests.test_valid_approved_and_draft_specs) ... ok
+test_tier1_budget_counts_tracked_untracked_and_ignores_binary_and_verify (tests.test_spec_gate.Tier1BudgetTests.test_tier1_budget_counts_tracked_untracked_and_ignores_binary_and_verify) ... ok
+test_adapter_drift_hook_and_fast_check_failure (tests.test_staged_pipeline.StagedPipelineTests.test_adapter_drift_hook_and_fast_check_failure) ... ok
+test_idle_partial_commit_allowed_and_runs_only_fast_checks (tests.test_staged_pipeline.StagedPipelineTests.test_idle_partial_commit_allowed_and_runs_only_fast_checks) ... ok
+test_staged_guardrail_and_hooks_failures_fail_fast_before_stack_checks (tests.test_staged_pipeline.StagedPipelineTests.test_staged_guardrail_and_hooks_failures_fail_fast_before_stack_checks) ... ok
+test_task_mode_clean_worktree_attestation_forged_report_and_review_gate (tests.test_staged_pipeline.StagedPipelineTests.test_task_mode_clean_worktree_attestation_forged_report_and_review_gate) ... ok
+test_s3_end_to_end_six_step_workflow (tests.test_task.S3ExitScenarioTests.test_s3_end_to_end_six_step_workflow) ... ok
+test_micro_abort_corrupt_recovery_and_branch_switch_status (tests.test_task.TaskLifecycleTests.test_micro_abort_corrupt_recovery_and_branch_switch_status) ... ok
+test_tier2_review_resume_done_and_abort_transitions (tests.test_task.TaskLifecycleTests.test_tier2_review_resume_done_and_abort_transitions) ... ok
+test_start_rejects_no_head_dirty_tree_draft_and_active_task (tests.test_task.TaskStartPreconditionsTests.test_start_rejects_no_head_dirty_tree_draft_and_active_task) ... ok
+test_report_write_and_read_roundtrip_and_empty_stacks (tests.test_verify.ReportTests.test_report_write_and_read_roundtrip_and_empty_stacks) ... ok
+test_write_report_includes_check_timings_table (tests.test_verify.ReportTests.test_write_report_includes_check_timings_table) ... ok
+test_python_stack_order_and_fast_filter (tests.test_verify.StackRegistryTests.test_python_stack_order_and_fast_filter) ... ok
+test_missing_uv_raises_tool_missing_error (tests.test_verify.StackRunnerTests.test_missing_uv_raises_tool_missing_error) ... ok
+test_stops_at_first_failure_and_keeps_last_40_lines (tests.test_verify.StackRunnerTests.test_stops_at_first_failure_and_keeps_last_40_lines) ... ok
+test_failures_delete_stale_report (tests.test_verify.VerifyPipelineTests.test_failures_delete_stale_report) ... ok
+test_verify_fast_and_no_report_options (tests.test_verify.VerifyPipelineTests.test_verify_fast_and_no_report_options) ... ok
+test_parses_single_and_multi_clause_ranges (tests.test_version.ParseRangeTests.test_parses_single_and_multi_clause_ranges) ... ok
+test_rejects_invalid_ranges (tests.test_version.ParseRangeTests.test_rejects_invalid_ranges) ... ok
+test_ignores_suffix_after_third_component (tests.test_version.ParseVersionTests.test_ignores_suffix_after_third_component) ... ok
+test_parses_two_and_three_component_versions (tests.test_version.ParseVersionTests.test_parses_two_and_three_component_versions) ... ok
+test_rejects_invalid_versions (tests.test_version.ParseVersionTests.test_rejects_invalid_versions) ... ok
+test_strict_mode_rejects_suffixes (tests.test_version.ParseVersionTests.test_strict_mode_rejects_suffixes) ... ok
+test_acceptance_cases (tests.test_version.SatisfiesTests.test_acceptance_cases) ... ok
+test_accepts_pre_parsed_inputs (tests.test_version.SatisfiesTests.test_accepts_pre_parsed_inputs) ... ok
+test_operator_boundaries_and_numeric_ordering (tests.test_version.SatisfiesTests.test_operator_boundaries_and_numeric_ordering) ... ok
+
+======================================================================
+ERROR: test_antigravity_fixtures_end_to_end (tests.test_cli.HookCliTests.test_antigravity_fixtures_end_to_end)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 561, in test_antigravity_fixtures_end_to_end
+    deny_out = json.loads(out)
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+======================================================================
+ERROR: test_claude_fixtures_end_to_end (tests.test_cli.HookCliTests.test_claude_fixtures_end_to_end)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 480, in test_claude_fixtures_end_to_end
+    parsed = json.loads(out)
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+======================================================================
+ERROR: test_hook_compatibility_gate_per_event_kind (tests.test_cli.HookCliTests.test_hook_compatibility_gate_per_event_kind)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 690, in test_hook_compatibility_gate_per_event_kind
+    c_out = json.loads(out)
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+======================================================================
+ERROR: test_hook_edge_cases_and_failure_policy (tests.test_cli.HookCliTests.test_hook_edge_cases_and_failure_policy)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 800, in test_hook_edge_cases_and_failure_policy
+    self.assertIn("ai-guard doctor", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+                                     ~~~~~~~~~~^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+======================================================================
+ERROR: test_pre_hooks_avoid_spawning_git_subprocess (tests.test_cli.HookCliTests.test_pre_hooks_avoid_spawning_git_subprocess)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 886, in test_pre_hooks_avoid_spawning_git_subprocess
+    json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny"
+    ~~~~~~~~~~^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+======================================================================
+ERROR: test_subprocess_utf8_hook_invocation (tests.test_cli.HookCliTests.test_subprocess_utf8_hook_invocation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 860, in test_subprocess_utf8_hook_invocation
+    out = json.loads(proc.stdout.decode("utf-8"))
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+======================================================================
+ERROR: test_utf8_stdin_over_cp1252_and_hook_recording (tests.test_cli.HookCliTests.test_utf8_stdin_over_cp1252_and_hook_recording)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\a\AI-guard\AI-guard\engine\tests\test_cli.py", line 661, in test_utf8_stdin_over_cp1252_and_hook_recording
+    self.assertEqual(json.loads(out)["decision"], "deny")
+                     ~~~~~~~~~~^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\json\decoder.py", line 363, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)
+
+----------------------------------------------------------------------
+Ran 168 tests in 37.752s
+
+FAILED (errors=7)
+Error: Process completed with exit code 1.

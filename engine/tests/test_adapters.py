@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ai_guard.adapters import (
     ADAPTER_REGISTRY,
@@ -155,6 +156,44 @@ class AdapterRegistryAndBaseTests(unittest.TestCase):
         self.assertIsNone(relativize_repo_path("/work/demo", "/work/demo2/a.py"))
         self.assertIsNone(relativize_repo_path("/work/demo", "../outside.py"))
         self.assertEqual(relativize_repo_path("/work/demo", r".\src\app.py"), "src/app.py")
+
+    def test_relativize_repo_path_resolves_windows_short_paths(self) -> None:
+        def fake_realpath(raw: str) -> str:
+            return raw.replace("RUNNER~1", "runneradmin")
+
+        with (
+            mock.patch("ai_guard.adapters.base.os.name", "nt"),
+            mock.patch("ai_guard.adapters.base.os.path.realpath", side_effect=fake_realpath),
+        ):
+            self.assertEqual(
+                relativize_repo_path(
+                    r"C:\Users\runneradmin\AppData\Local\Temp\repo",
+                    r"C:\Users\RUNNER~1\AppData\Local\Temp\repo\pyproject.toml",
+                ),
+                "pyproject.toml",
+            )
+            self.assertEqual(
+                relativize_repo_path(
+                    r"C:\Users\runneradmin\AppData\Local\Temp\repo",
+                    r"C:\Users\RUNNER~1\AppData\Local\Temp\repo\src\new_mod\new_file.py",
+                ),
+                "src/new_mod/new_file.py",
+            )
+            self.assertIsNone(
+                relativize_repo_path(
+                    r"C:\Users\runneradmin\AppData\Local\Temp\repo",
+                    r"C:\Users\RUNNER~1\AppData\Local\Temp\other\pyproject.toml",
+                )
+            )
+
+        if os.name == "nt" and Path(r"C:\PROGRA~1").exists():
+            self.assertEqual(
+                relativize_repo_path(
+                    r"C:\Program Files",
+                    r"C:\PROGRA~1\nonexistent_dir\pyproject.toml",
+                ),
+                "nonexistent_dir/pyproject.toml",
+            )
 
 
 class ClaudeAdapterTests(unittest.TestCase):

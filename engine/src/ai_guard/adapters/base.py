@@ -72,6 +72,34 @@ def _normalize_platform_path(raw_path: str) -> str | None:
     return posixpath.normpath(cleaned)
 
 
+def _relativize_normalized_absolute(
+    norm_root: str,
+    norm_path: str,
+    *,
+    is_win_abs: bool,
+) -> str | None:
+    if is_win_abs:
+        root_clean = norm_root.rstrip("/")
+        if len(root_clean) == 2:
+            root_clean += "/"
+        if norm_path.casefold() == root_clean.casefold():
+            return None
+        prefix = root_clean if root_clean.endswith("/") else f"{root_clean}/"
+        if not norm_path.casefold().startswith(prefix.casefold()):
+            return None
+        rel = norm_path[len(prefix) :]
+        return normalize_path(rel) if rel else None
+
+    root_clean = "/" if norm_root == "/" else norm_root.rstrip("/")
+    if norm_path == root_clean:
+        return None
+    prefix = "/" if root_clean == "/" else f"{root_clean}/"
+    if not norm_path.startswith(prefix):
+        return None
+    rel = norm_path[len(prefix) :]
+    return normalize_path(rel) if rel else None
+
+
 def relativize_repo_path(repo_root: str, raw_path: str) -> str | None:
     """Relativize raw_path against repo_root with '/' separators and drive-case tolerance."""
     norm_path = _normalize_platform_path(raw_path)
@@ -96,26 +124,29 @@ def relativize_repo_path(repo_root: str, raw_path: str) -> str | None:
     if is_win_abs != root_is_win or is_posix_abs != root_is_posix:
         return None
 
-    if is_win_abs:
-        root_clean = norm_root.rstrip("/")
-        if len(root_clean) == 2:
-            root_clean += "/"
-        if norm_path.casefold() == root_clean.casefold():
-            return None
-        prefix = root_clean if root_clean.endswith("/") else f"{root_clean}/"
-        if not norm_path.casefold().startswith(prefix.casefold()):
-            return None
-        rel = norm_path[len(prefix) :]
-        return normalize_path(rel) if rel else None
+    rel = _relativize_normalized_absolute(norm_root, norm_path, is_win_abs=is_win_abs)
+    if rel is not None:
+        return rel
 
-    root_clean = "/" if norm_root == "/" else norm_root.rstrip("/")
-    if norm_path == root_clean:
-        return None
-    prefix = "/" if root_clean == "/" else f"{root_clean}/"
-    if not norm_path.startswith(prefix):
-        return None
-    rel = norm_path[len(prefix) :]
-    return normalize_path(rel) if rel else None
+    if (is_win_abs and os.name == "nt") or (is_posix_abs and os.name != "nt"):
+        try:
+            resolved_root = _normalize_platform_path(os.path.realpath(repo_root.strip()))
+            resolved_path = _normalize_platform_path(os.path.realpath(raw_path.strip()))
+        except OSError:
+            return None
+        if resolved_root is None or resolved_path is None:
+            return None
+        res_path_win = bool(_WINDOWS_DRIVE_RE.match(resolved_path))
+        res_root_win = bool(_WINDOWS_DRIVE_RE.match(resolved_root))
+        res_path_posix = resolved_path.startswith("/")
+        res_root_posix = resolved_root.startswith("/")
+        if res_path_win != res_root_win or res_path_posix != res_root_posix:
+            return None
+        return _relativize_normalized_absolute(
+            resolved_root, resolved_path, is_win_abs=res_path_win
+        )
+
+    return None
 
 
 def resolve_repo_root(
