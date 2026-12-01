@@ -71,15 +71,15 @@ class DoctorResult:
 class DoctorProbes:
     """Injectable environment probes for testing `doctor` deterministically."""
 
-    which: Callable[[str], str | None] = shutil.which
+    which: Callable[[str], str | None] | None = None
     is_windows: bool | None = None
     proc_version_path: Path = Path("/proc/version")
     proc_mounts_path: Path = Path("/proc/mounts")
     euid: int | None = None
     env_repo_path: Path | None = None
-    find_repo_root: Callable[[Path], Path] = find_repo_root
-    get_git_config: Callable[[Path, str], str | None] = get_git_config
-    is_ancestor: Callable[[Path, str, str], bool] = is_ancestor
+    find_repo_root: Callable[[Path], Path] | None = None
+    get_git_config: Callable[[Path, str], str | None] | None = None
+    is_ancestor: Callable[[Path, str, str], bool] | None = None
 
 
 def _preview_items(items: Sequence[str], *, limit: int = _PREVIEW_LIMIT) -> str:
@@ -90,7 +90,8 @@ def _preview_items(items: Sequence[str], *, limit: int = _PREVIEW_LIMIT) -> str:
 
 
 def _check_tools(probes: DoctorProbes) -> tuple[str | None, DoctorCheck, DoctorCheck]:
-    git_bin = probes.which("git")
+    which_fn = shutil.which if probes.which is None else probes.which
+    git_bin = which_fn("git")
     git_check = (
         DoctorCheck("git", "ok", git_bin)
         if git_bin is not None
@@ -101,7 +102,7 @@ def _check_tools(probes: DoctorProbes) -> tuple[str | None, DoctorCheck, DoctorC
             fix="Install Git and ensure 'git' is on PATH.",
         )
     )
-    uv_bin = probes.which("uv")
+    uv_bin = which_fn("uv")
     uv_check = (
         DoctorCheck("uv", "ok", uv_bin)
         if uv_bin is not None
@@ -162,8 +163,9 @@ def _check_engine(repo_root: Path, engine_version: str) -> tuple[DoctorCheck, Po
 
 
 def _check_hooks_path(repo_root: Path, probes: DoctorProbes) -> DoctorCheck:
+    git_config_fn = get_git_config if probes.get_git_config is None else probes.get_git_config
     try:
-        actual = probes.get_git_config(repo_root, "core.hooksPath")
+        actual = git_config_fn(repo_root, "core.hooksPath")
     except GitError as exc:
         return DoctorCheck(
             "hooks-path",
@@ -398,8 +400,9 @@ def _check_task_state(
             fix="Run 'ai-guard task done --abort' and restart the task with 'ai-guard task start'.",
         )
 
+    is_ancestor_fn = is_ancestor if probes.is_ancestor is None else probes.is_ancestor
     try:
-        descends = probes.is_ancestor(repo_root, state.base, "HEAD")
+        descends = is_ancestor_fn(repo_root, state.base, "HEAD")
     except GitError as exc:
         return DoctorCheck(
             "task-state",
@@ -438,8 +441,9 @@ def run_doctor(
     if git_bin is None:
         return DoctorResult(ci=ci, checks=(git_check, uv_check))
 
+    find_root_fn = find_repo_root if active_probes.find_repo_root is None else active_probes.find_repo_root
     try:
-        repo_root = active_probes.find_repo_root(start_dir)
+        repo_root = find_root_fn(start_dir)
     except GitError as exc:
         repo_check = DoctorCheck(
             "repo",
