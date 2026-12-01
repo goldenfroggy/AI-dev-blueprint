@@ -308,9 +308,11 @@ class CliSkeletonTests(unittest.TestCase):
             outside = Path(tmp)
             for argv in ungated:
                 with self.subTest(location="outside", argv=argv):
-                    code, _stdout, stderr = _run_in_dir(outside, argv)
-                    self.assertEqual(code, cli.EXIT_USAGE)
-                    self.assertIn("not implemented", stderr)
+                    code, stdout, stderr = _run_in_dir(outside, argv)
+                    self.assertEqual(code, cli.EXIT_FAIL)
+                    self.assertEqual(stderr, "")
+                    self.assertIn("[fail]", stdout)
+                    self.assertIn("fix:", stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -319,9 +321,58 @@ class CliSkeletonTests(unittest.TestCase):
             with mock.patch("ai_guard.cli.__version__", "0.2.0"):
                 for argv in ungated:
                     with self.subTest(location="incompatible", argv=argv):
-                        code, _stdout, stderr = _run_in_dir(root, argv)
-                        self.assertEqual(code, cli.EXIT_USAGE)
-                        self.assertIn("not implemented", stderr)
+                        code, stdout, stderr = _run_in_dir(root, argv)
+                        self.assertEqual(code, cli.EXIT_FAIL)
+                        self.assertEqual(stderr, "")
+                        self.assertIn("[fail] engine:", stdout)
+                        self.assertIn("uv tool install --force", stdout)
+
+    def test_doctor_cli_healthy_local_and_ci(self) -> None:
+        from ai_guard.adapters import sync_adapters
+        from ai_guard.core.lock import lock_repo
+        from ai_guard.core.policy import load_policy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                _init_git_repo(root)
+                subprocess.run(
+                    ["git", "config", "core.hooksPath", ".githooks"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                _write_blueprint(root, {"harnesses": ["claude", "antigravity"]})
+                (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                lock_repo(root, policy)
+
+                with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
+                    code, stdout, stderr = _run_in_dir(root, ["doctor"])
+                    self.assertEqual(code, cli.EXIT_OK, stdout)
+                    self.assertEqual(stderr, "")
+                    self.assertIn("[ok] engine:", stdout)
+                    self.assertIn("[ok] harness:claude:", stdout)
+                    self.assertIn("[ok] harness:antigravity:", stdout)
+                    self.assertIn("[warn] antigravity-policy:", stdout)
+                    self.assertIn("fix:", stdout)
+
+                    ci_code, ci_stdout, ci_stderr = _run_in_dir(root, ["doctor", "--ci"])
+                    self.assertEqual(ci_code, cli.EXIT_OK, ci_stdout)
+                    self.assertEqual(ci_stderr, "")
+                    self.assertIn("[ok] engine:", ci_stdout)
+                    self.assertIn("[ok] adapter-drift:", ci_stdout)
+                    self.assertNotIn("hooks-path", ci_stdout)
+                    self.assertNotIn("antigravity-policy", ci_stdout)
+            finally:
+                for dirpath, _dirnames, filenames in os.walk(root):
+                    for filename in filenames:
+                        try:
+                            os.chmod(Path(dirpath) / filename, 0o644)
+                        except OSError:
+                            pass
 
     def test_internal_error_returns_four(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

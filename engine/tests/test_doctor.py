@@ -1,0 +1,553 @@
+"""Unit tests for ai_guard.doctor."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from ai_guard.adapters import DRIFT_FIX_HINT, sync_adapters
+from ai_guard.core.lock import lock_repo, unlock_repo
+from ai_guard.core.policy import load_policy
+from ai_guard.core.state import TaskState, save_state, state_path
+from ai_guard.doctor import (
+    DoctorCheck,
+    DoctorProbes,
+    DoctorResult,
+    format_doctor_report,
+    run_doctor,
+)
+
+
+def _make_tree_writable(root: Path) -> None:
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for filename in filenames:
+            path = Path(dirpath) / filename
+            try:
+                os.chmod(path, 0o644)
+            except OSError:
+                pass
+
+
+def _init_repo(
+    root: Path,
+    *,
+    hooks_path: str | None = ".githooks",
+    with_commit: bool = True,
+) -> None:
+    subprocess.run(
+        ["git", "init"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for key, val in (
+        ("user.name", "Test User"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+    ):
+        subprocess.run(
+            ["git", "config", key, val],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    if hooks_path is not None:
+        subprocess.run(
+            ["git", "config", "core.hooksPath", hooks_path],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    if with_commit:
+        (root / "README.md").write_text("# Demo\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "README.md"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "initial"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+
+def _write_blueprint(
+    root: Path,
+    overrides: dict[str, object] | None = None,
+) -> Path:
+    data: dict[str, object] = {
+        "schema_version": 1,
+        "engine": ">=0.1,<0.2",
+        "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+        "stacks": ["python"],
+        "harnesses": ["claude", "antigravity"],
+        "protected_files": ["pyproject.toml"],
+    }
+    if overrides:
+        data.update(overrides)
+    path = root / ".blueprint.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _healthy_probes(
+    tmp_dir: Path,
+    *,
+    which_map: dict[str, str | None] | None = None,
+    euid: int | None = 1000,
+    env_repo_path: Path | None = None,
+    proc_version_text: str = "Linux version 6.8.0-generic",
+    proc_mounts_text: str = "/dev/sda1 / ext4 rw 0 0\n",
+) -> DoctorProbes:
+    proc_ver = tmp_dir / "_proc_version"
+    proc_mounts = tmp_dir / "_proc_mounts"
+    proc_ver.write_text(proc_version_text, encoding="utf-8")
+    proc_mounts.write_text(proc_mounts_text, encoding="utf-8")
+    tools = {"git": "/usr/bin/git", "uv": "/usr/bin/uv"}
+    if which_map is not None:
+        tools.update(which_map)
+    return DoctorProbes(
+        which=lambda name: tools.get(name),
+        proc_version_path=proc_ver,
+        proc_mounts_path=proc_mounts,
+        euid=euid,
+        env_repo_path=env_repo_path,
+    )
+
+
+class DoctorTests(unittest.TestCase):
+    def _assert_actionable(self, result: DoctorResult) -> str:
+        report = format_doctor_report(result)
+        lines = report.splitlines()
+        for check in result.checks:
+            if check.status in ("warn", "fail"):
+                self.assertIsNotNone(check.fix)
+                assert check.fix is not None
+                self.assertTrue(check.fix.strip())
+                header = f"[{check.status}] {check.name}: {check.detail}"
+                self.assertIn(header, lines)
+                idx = lines.index(header)
+                self.assertLess(idx + 1, len(lines))
+                self.assertEqual(lines[idx + 1], f"  fix: {check.fix}")
+        return report
+
+    def _by_name(self, result: DoctorResult, name: str) -> list[DoctorCheck]:
+        return [c for c in result.checks if c.name == name]
+
+    def test_doctor_check_requires_fix_for_warn_and_fail(self) -> None:
+        ok_check = DoctorCheck("git", "ok", "/usr/bin/git")
+        self.assertIsNone(ok_check.fix)
+
+        for status in ("warn", "fail"):
+            with self.subTest(status=status):
+                with self.assertRaises(ValueError):
+                    DoctorCheck("x", status, "broken", fix=None)
+                with self.assertRaises(ValueError):
+                    DoctorCheck("x", status, "broken", fix="   ")
+
+    def test_healthy_local_repo_with_claude_and_antigravity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(root, {"harnesses": ["claude", "antigravity"]})
+                (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                lock_repo(root, policy)
+
+                res = run_doctor(
+                    root,
+                    engine_version="0.1.5",
+                    probes=_healthy_probes(base),
+                )
+                report = self._assert_actionable(res)
+                self.assertTrue(res.passed, report)
+                by_name = {c.name: c for c in res.checks}
+                for expected_ok in (
+                    "engine",
+                    "git",
+                    "uv",
+                    "hooks-path",
+                    "protected-files",
+                    "filesystem",
+                    "adapter-drift",
+                    "harness:claude",
+                    "harness:antigravity",
+                    "task-state",
+                ):
+                    self.assertEqual(by_name[expected_ok].status, "ok", expected_ok)
+
+                self.assertEqual(by_name["antigravity-policy"].status, "warn")
+                self.assertIn("Summary: 10 ok, 1 warn, 0 fail", report)
+            finally:
+                _make_tree_writable(base)
+
+    def test_healthy_local_repo_generic_and_empty_harnesses(self) -> None:
+        for harnesses in (["generic"], []):
+            with self.subTest(harnesses=harnesses), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = base / "repo"
+                root.mkdir()
+                try:
+                    _init_repo(root)
+                    _write_blueprint(root, {"harnesses": harnesses})
+                    (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                    policy = load_policy(root)
+                    lock_repo(root, policy)
+
+                    res = run_doctor(
+                        root,
+                        engine_version="0.1.0",
+                        probes=_healthy_probes(base),
+                    )
+                    report = self._assert_actionable(res)
+                    self.assertTrue(res.passed, report)
+                    self.assertEqual(self._by_name(res, "antigravity-policy"), [])
+                    generic = self._by_name(res, "harness:generic")[0]
+                    self.assertEqual(generic.status, "ok")
+                    self.assertIn("L0, L1, L4-L6", generic.detail)
+                    self.assertIn("0 warn, 0 fail", report)
+                finally:
+                    _make_tree_writable(base)
+
+    def test_ci_mode_skips_local_only_checks_and_flags_ci_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                # Deliberately broken local-only state: no hooksPath, writable files,
+                # euid=0, antigravity enabled, corrupt state.json.
+                _init_repo(root, hooks_path=None)
+                _write_blueprint(root, {"harnesses": ["antigravity"]})
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                spath = state_path(root)
+                spath.parent.mkdir(parents=True, exist_ok=True)
+                spath.write_text("{corrupt", encoding="utf-8")
+
+                res = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.2",
+                    probes=_healthy_probes(base, euid=0),
+                )
+                report = self._assert_actionable(res)
+                self.assertTrue(res.passed, report)
+                self.assertEqual(
+                    [c.name for c in res.checks],
+                    ["engine", "git", "uv", "adapter-drift"],
+                )
+
+                # Drift in --ci fails.
+                (root / ".agents" / "hooks.json").write_text("{}\n", encoding="utf-8")
+                bad_res = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.2",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(bad_res)
+                self.assertFalse(bad_res.passed)
+                self.assertEqual(self._by_name(bad_res, "adapter-drift")[0].status, "fail")
+            finally:
+                _make_tree_writable(base)
+
+    def test_engine_compatibility_and_policy_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            res_out = run_doctor(outside, probes=_healthy_probes(base))
+            self._assert_actionable(res_out)
+            self.assertFalse(res_out.passed)
+            self.assertEqual(self._by_name(res_out, "repo")[0].status, "fail")
+
+            root = base / "repo"
+            root.mkdir()
+            _init_repo(root)
+
+            # Missing .blueprint.json
+            res_missing = run_doctor(root, probes=_healthy_probes(base))
+            self._assert_actionable(res_missing)
+            self.assertFalse(res_missing.passed)
+            eng_missing = self._by_name(res_missing, "engine")[0]
+            self.assertEqual(eng_missing.status, "fail")
+            self.assertIn(".blueprint.json", eng_missing.fix or "")
+
+            # Unsupported schema_version
+            _write_blueprint(root, {"schema_version": 99})
+            res_schema = run_doctor(root, probes=_healthy_probes(base))
+            self._assert_actionable(res_schema)
+            self.assertFalse(res_schema.passed)
+            eng_schema = self._by_name(res_schema, "engine")[0]
+            self.assertIn("schema_version", eng_schema.detail)
+
+            # Incompatible engine range still runs remaining checks
+            _write_blueprint(root, {"harnesses": ["generic"]})
+            res_incompat = run_doctor(
+                root,
+                engine_version="0.2.0",
+                probes=_healthy_probes(base),
+            )
+            report = self._assert_actionable(res_incompat)
+            self.assertFalse(res_incompat.passed)
+            eng_incompat = self._by_name(res_incompat, "engine")[0]
+            self.assertEqual(eng_incompat.status, "fail")
+            self.assertIn("uv tool install --force", eng_incompat.fix or "")
+            self.assertIn("[ok] hooks-path:", report)
+
+    def test_missing_git_and_uv_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            _init_repo(root)
+            _write_blueprint(root, {"harnesses": ["generic"]})
+
+            res_no_uv = run_doctor(
+                root,
+                engine_version="0.1.0",
+                probes=_healthy_probes(base, which_map={"uv": None}),
+            )
+            self._assert_actionable(res_no_uv)
+            self.assertFalse(res_no_uv.passed)
+            self.assertEqual(self._by_name(res_no_uv, "uv")[0].status, "fail")
+            self.assertEqual(self._by_name(res_no_uv, "hooks-path")[0].status, "ok")
+
+            res_no_git = run_doctor(
+                root,
+                probes=_healthy_probes(base, which_map={"git": None, "uv": None}),
+            )
+            self._assert_actionable(res_no_git)
+            self.assertFalse(res_no_git.passed)
+            self.assertEqual([c.name for c in res_no_git.checks], ["git", "uv"])
+
+    def test_hooks_path_and_protected_file_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root, hooks_path=".other")
+                _write_blueprint(root, {"harnesses": ["generic"]})
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+
+                # Writable while locked + wrong hooksPath -> both fail
+                res_fail = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_fail)
+                self.assertFalse(res_fail.passed)
+                hp = self._by_name(res_fail, "hooks-path")[0]
+                self.assertEqual(hp.status, "fail")
+                self.assertIn("git config core.hooksPath .githooks", hp.fix or "")
+                pf = self._by_name(res_fail, "protected-files")[0]
+                self.assertEqual(pf.status, "fail")
+                self.assertIn("ai-guard lock", pf.fix or "")
+
+                # Fix hooksPath, unlock repo -> protected-files is warn (doctor passes)
+                subprocess.run(
+                    ["git", "config", "core.hooksPath", ".githooks"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                policy = load_policy(root)
+                unlock_repo(root, policy)
+                res_unlocked = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_unlocked)
+                self.assertTrue(res_unlocked.passed)
+                pf_warn = self._by_name(res_unlocked, "protected-files")[0]
+                self.assertEqual(pf_warn.status, "warn")
+                self.assertIn("unlocked", pf_warn.detail)
+                self.assertIn("ai-guard lock", pf_warn.fix or "")
+            finally:
+                _make_tree_writable(base)
+
+    def test_filesystem_wsl_and_root_probes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(root, {"harnesses": ["generic"]})
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+
+                # WSL /mnt/d without metadata + euid=0 -> two filesystem warnings
+                res_both = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(
+                        base,
+                        euid=0,
+                        env_repo_path=Path("/mnt/d/repo"),
+                        proc_version_text="Linux version 5.15.153.1-microsoft-standard-WSL2",
+                        proc_mounts_text="D:\\ /mnt/d drvfs rw,noatime 0 0\n",
+                    ),
+                )
+                self._assert_actionable(res_both)
+                self.assertTrue(res_both.passed)
+                fs_checks = self._by_name(res_both, "filesystem")
+                self.assertEqual(len(fs_checks), 2)
+                self.assertTrue(all(c.status == "warn" for c in fs_checks))
+                self.assertIn("wsl --shutdown", fs_checks[0].fix or "")
+                self.assertIn("non-root", fs_checks[1].fix or "")
+
+                # WSL /mnt/d WITH metadata and non-root -> ok
+                res_meta = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(
+                        base,
+                        euid=1000,
+                        env_repo_path=Path("/mnt/d/repo"),
+                        proc_version_text="Linux version 5.15.153.1-microsoft-standard-WSL2",
+                        proc_mounts_text="D:\\ /mnt/d drvfs rw,metadata 0 0\n",
+                    ),
+                )
+                self._assert_actionable(res_meta)
+                self.assertEqual(self._by_name(res_meta, "filesystem")[0].status, "ok")
+            finally:
+                _make_tree_writable(base)
+
+    def test_adapter_drift_and_harness_hook_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(root, {"harnesses": ["claude", "antigravity"]})
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                policy = load_policy(root)
+                lock_repo(root, policy)
+
+                # Missing hook configs -> adapter-drift + both harness checks fail
+                res_missing = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_missing)
+                self.assertFalse(res_missing.passed)
+                self.assertEqual(self._by_name(res_missing, "adapter-drift")[0].status, "fail")
+                self.assertEqual(self._by_name(res_missing, "adapter-drift")[0].fix, DRIFT_FIX_HINT)
+                self.assertEqual(self._by_name(res_missing, "harness:claude")[0].status, "fail")
+                self.assertEqual(
+                    self._by_name(res_missing, "harness:antigravity")[0].status, "fail"
+                )
+
+                # Sync, then manually corrupt CLAUDE.md and .claude/settings.json
+                unlock_repo(root, policy)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                (root / "CLAUDE.md").write_text("edited\n", encoding="utf-8")
+                (root / ".claude" / "settings.json").write_text("{bad", encoding="utf-8")
+                lock_repo(root, policy)
+
+                res_corrupt = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_corrupt)
+                self.assertFalse(res_corrupt.passed)
+                self.assertEqual(self._by_name(res_corrupt, "adapter-drift")[0].status, "fail")
+                self.assertEqual(self._by_name(res_corrupt, "harness:claude")[0].status, "fail")
+                self.assertEqual(
+                    self._by_name(res_corrupt, "harness:antigravity")[0].status, "ok"
+                )
+            finally:
+                _make_tree_writable(base)
+
+    def test_task_state_ancestry_and_corrupt_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(root, {"harnesses": ["generic"]})
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+
+                head = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                save_state(
+                    root,
+                    TaskState(phase="execute", task_id="20261201-micro", tier=1, base=head),
+                )
+
+                res_ok = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_ok)
+                self.assertEqual(self._by_name(res_ok, "task-state")[0].status, "ok")
+
+                # HEAD not descending from base -> warn
+                probes = _healthy_probes(base)
+                diverged_probes = DoctorProbes(
+                    which=probes.which,
+                    proc_version_path=probes.proc_version_path,
+                    proc_mounts_path=probes.proc_mounts_path,
+                    euid=probes.euid,
+                    is_ancestor=lambda _r, _a, _d: False,
+                )
+                res_div = run_doctor(root, engine_version="0.1.0", probes=diverged_probes)
+                self._assert_actionable(res_div)
+                self.assertTrue(res_div.passed)
+                ts_warn = self._by_name(res_div, "task-state")[0]
+                self.assertEqual(ts_warn.status, "warn")
+                self.assertIn("not a descendant", ts_warn.detail)
+                self.assertIn("task done --abort", ts_warn.fix or "")
+
+                # Corrupt state.json -> fail
+                state_path(root).write_text("{broken", encoding="utf-8")
+                res_corrupt = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_corrupt)
+                self.assertFalse(res_corrupt.passed)
+                ts_fail = self._by_name(res_corrupt, "task-state")[0]
+                self.assertEqual(ts_fail.status, "fail")
+                self.assertIn("task done --abort", ts_fail.fix or "")
+            finally:
+                _make_tree_writable(base)
+
+
+if __name__ == "__main__":
+    unittest.main()

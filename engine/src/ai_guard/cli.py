@@ -43,17 +43,22 @@ def _install_tag_for_policy(policy: Policy) -> str:
     return f"engine-v{clause.version[0]}.{clause.version[1]}"
 
 
-def format_incompatibility_message(engine_version: str, policy: Policy) -> str:
-    """Format the compatibility-gate failure message with install hint."""
+def install_command_for_policy(policy: Policy) -> str:
+    """Return the uv tool install command for policy's target engine tag."""
     source = (
         policy.engine_source
         if policy.engine_source.startswith("git+")
         else f"git+{policy.engine_source}"
     )
     tag = _install_tag_for_policy(policy)
+    return f'uv tool install --force "{source}@{tag}#subdirectory=engine"'
+
+
+def format_incompatibility_message(engine_version: str, policy: Policy) -> str:
+    """Format the compatibility-gate failure message with install hint."""
     return (
         f'ai-guard {engine_version} does not satisfy engine range "{policy.engine}" in .blueprint.json.\n'
-        f'Install: uv tool install --force "{source}@{tag}#subdirectory=engine"'
+        f"Install: {install_command_for_policy(policy)}"
     )
 
 
@@ -415,6 +420,17 @@ def _dispatch(
 ) -> int:
     if args.command == "hook":
         return run_hook(args.harness, args.event)
+
+    if args.command == "doctor":
+        from ai_guard.doctor import format_doctor_report, run_doctor
+
+        doctor_res = run_doctor(
+            Path.cwd(),
+            ci=args.ci,
+            engine_version=__version__,
+        )
+        print(format_doctor_report(doctor_res))
+        return EXIT_OK if doctor_res.passed else EXIT_FAIL
 
     from ai_guard.core.spec_gate import SpecError
     from ai_guard.core.state import StateError
