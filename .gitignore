@@ -1,17 +1,31 @@
 # AI dev tools & local personal memory/index
 .projectmem/
 .codegraph/
-.claude/settings.local.json
+/.claude/
+CLAUDE.local.md
+/.agents/
 .cursor/
+.gemini/
+.codex/
+.aider*
+.rtk/
+.context-mode/
 
 # Secrets & environment variables
 .env
 .env.*
 !.env.example
+.envrc
 *.pem
 *.key
 *.p12
 *.pfx
+*.crt
+*.jks
+*.keystore
+.netrc
+credentials.json
+*token*.json
 .secrets/
 secrets/
 
@@ -28,26 +42,43 @@ dist/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.pyright/
+.hypothesis/
 .coverage
+coverage.xml
 htmlcov/
 .tox/
 .nox/
+*.db
+*.sqlite
+*.sqlite3
 
 # Local verification & scratch
 .verify/
 scratch/
 errors/
+captures/
+recordings/
+hook-recordings/
+*.jsonl
+sandbox-*/
+/tmp/
+tmp/
+*.log
 
 # OS & IDE
 .DS_Store
 Thumbs.db
+ehthumbs.db
 desktop.ini
 .vscode/
 .idea/
 *.swp
 *.swo
+*.tmp
+*.bak
 *~
 
-#Docs
+# Docs
 docs/archive/
 docs/PLAN.md
