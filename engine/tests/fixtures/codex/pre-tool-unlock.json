@@ -1,0 +1,13 @@
+{
+  "session_id": "codex-session-001",
+  "transcript_path": "C:\\Users\\dev\\.codex\\sessions\\session-001.jsonl",
+  "cwd": "D:\\work\\demo",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5.4",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_use_id": "call_codex_005",
+  "tool_input": {
+    "command": "ai-guard unlock"
+  }
+}
