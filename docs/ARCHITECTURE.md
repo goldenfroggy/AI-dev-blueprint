@@ -217,7 +217,7 @@ Limitations:
 
 - Hook payload formats change between harness versions. Mitigation: real payload fixtures, `ai-guard doctor`, and the floor.
 - On Windows, git cannot replace read-only files during checkout, pull, or `copier update`. Run `ai-guard unlock` first.
-- Root ignores read-only permissions. WSL `/mnt/*` without the `metadata` mount option ignores `chmod`.
+- Root ignores read-only permissions. On WSL `/mnt/*` (`drvfs`) without the `metadata` mount option, `chmod` only toggles the Windows read-only attribute (so `open` write denial works via `PermissionError` at mode `0555`, while full POSIX mode bits are ignored); `lock`/`status`/`doctor` still warn with an actionable `fix:`.
 - Antigravity `PostToolUse` cannot return feedback. PostEdit findings surface at Stop and verify instead.
 - The `PreShell` deny-list is a regex heuristic. The floor remains the authority.
 
