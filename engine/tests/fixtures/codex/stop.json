@@ -1,0 +1,10 @@
+{
+  "session_id": "codex-session-001",
+  "transcript_path": "C:\\Users\\dev\\.codex\\sessions\\session-001.jsonl",
+  "cwd": "D:\\work\\demo",
+  "hook_event_name": "Stop",
+  "model": "gpt-5.4",
+  "permission_mode": "default",
+  "stop_hook_active": false,
+  "last_assistant_message": "Updated src/demo/app.py."
+}

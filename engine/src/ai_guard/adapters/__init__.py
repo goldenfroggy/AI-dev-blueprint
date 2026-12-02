@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from ai_guard.adapters.antigravity import AntigravityAdapter
 from ai_guard.adapters.base import Adapter
 from ai_guard.adapters.claude import ClaudeAdapter
+from ai_guard.adapters.codex import CodexAdapter
 from ai_guard.adapters.gemini_cli import GeminiCliAdapter
 from ai_guard.adapters.generic import GenericAdapter
 from ai_guard.core.globs import normalize_path
@@ -23,6 +24,7 @@ ADAPTER_REGISTRY: dict[str, Adapter] = {
     "claude": ClaudeAdapter(),
     "antigravity": AntigravityAdapter(),
     "gemini_cli": GeminiCliAdapter(),
+    "codex": CodexAdapter(),
 }
 KNOWN_HARNESSES: frozenset[str] = frozenset(ADAPTER_REGISTRY)
 

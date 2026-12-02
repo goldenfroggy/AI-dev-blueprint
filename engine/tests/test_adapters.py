@@ -23,6 +23,7 @@ from ai_guard.adapters import (
 from ai_guard.adapters.antigravity import AntigravityAdapter
 from ai_guard.adapters.base import GENERATED_MARKER, relativize_repo_path, resolve_repo_root
 from ai_guard.adapters.claude import ClaudeAdapter
+from ai_guard.adapters.codex import CodexAdapter
 from ai_guard.adapters.gemini_cli import GeminiCliAdapter
 from ai_guard.adapters.generic import GenericAdapter
 from ai_guard.core.ci import format_ci_result, run_ci
@@ -118,26 +119,28 @@ class AdapterRegistryAndBaseTests(unittest.TestCase):
     def test_registry_and_helpers(self) -> None:
         self.assertEqual(
             KNOWN_HARNESSES,
-            frozenset({"generic", "claude", "antigravity", "gemini_cli"}),
+            frozenset({"generic", "claude", "antigravity", "gemini_cli", "codex"}),
         )
         self.assertIsInstance(get_adapter("generic"), GenericAdapter)
         self.assertIsInstance(get_adapter("claude"), ClaudeAdapter)
         self.assertIsInstance(get_adapter("antigravity"), AntigravityAdapter)
         self.assertIsInstance(get_adapter("gemini_cli"), GeminiCliAdapter)
+        self.assertIsInstance(get_adapter("codex"), CodexAdapter)
         self.assertEqual(
             set(ADAPTER_REGISTRY),
-            {"generic", "claude", "antigravity", "gemini_cli"},
+            {"generic", "claude", "antigravity", "gemini_cli", "codex"},
         )
 
         with self.assertRaises(KeyError):
             get_adapter("unknown")
 
-        owned = enabled_owned_paths(["generic", "claude", "antigravity", "gemini_cli"])
+        owned = enabled_owned_paths(["generic", "claude", "antigravity", "gemini_cli", "codex"])
         self.assertIn("CLAUDE.md", owned)
         self.assertIn(".claude/settings.json", owned)
         self.assertIn(".agents/hooks.json", owned)
         self.assertIn("GEMINI.md", owned)
         self.assertIn(".gemini/settings.json", owned)
+        self.assertIn(".codex/hooks.json", owned)
         self.assertEqual(len(owned), len(set(owned)))
 
     def test_resolve_repo_root_fallbacks(self) -> None:
@@ -865,6 +868,353 @@ class GeminiCliAdapterTests(unittest.TestCase):
             self.assertEqual(set(cleaned.deleted), set(self.adapter.owned_paths()))
             self.assertFalse((root / "GEMINI.md").exists())
             self.assertFalse((root / ".gemini").exists())
+
+
+class CodexAdapterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = CodexAdapter()
+        self.policy = _policy(["codex"])
+
+    def test_generated_files_snapshot_and_determinism(self) -> None:
+        files_first = self.adapter.files(self.policy)
+        files_second = self.adapter.files(self.policy)
+        self.assertEqual(files_first, files_second)
+        self.assertEqual(tuple(files_first.keys()), self.adapter.owned_paths())
+        self.assertNotIn("AGENTS.md", files_first)
+
+        hooks = json.loads(files_first[".codex/hooks.json"])
+        self.assertEqual(
+            hooks,
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "apply_patch",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "ai-guard hook codex pre-edit",
+                                    "timeout": 10,
+                                }
+                            ],
+                        },
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "ai-guard hook codex pre-shell",
+                                    "timeout": 10,
+                                }
+                            ],
+                        },
+                    ],
+                    "PostToolUse": [
+                        {
+                            "matcher": "apply_patch",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "ai-guard hook codex post-edit",
+                                    "timeout": 10,
+                                }
+                            ],
+                        }
+                    ],
+                    "Stop": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "ai-guard hook codex stop",
+                                    "timeout": 30,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+        )
+
+        ag_files = AntigravityAdapter().files(self.policy)
+        for skill in ("ai-kickoff", "ai-interview", "ai-review"):
+            self.assertEqual(
+                files_first[f".agents/skills/{skill}/SKILL.md"],
+                ag_files[f".agents/skills/{skill}/SKILL.md"],
+            )
+
+    def test_parse_and_render_against_all_codex_fixtures(self) -> None:
+        ev_patch = self.adapter.parse("pre-edit", _load_fixture("codex", "pre-tool-apply-patch.json"))
+        self.assertEqual(
+            ev_patch,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+        self.assertEqual(self.adapter.render("PreEdit", Decision("neutral")), "")
+
+        ev_pyproj = self.adapter.parse("pre-edit", _load_fixture("codex", "pre-tool-pyproject.json"))
+        self.assertEqual(
+            ev_pyproj,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("pyproject.toml",)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            dec_pyproj = evaluate_event(
+                Event(kind="PreEdit", repo_root=str(root), paths=ev_pyproj.paths),  # type: ignore[union-attr]
+                self.policy,
+            )
+            rendered = json.loads(self.adapter.render("PreEdit", dec_pyproj))
+            self.assertEqual(
+                rendered,
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": dec_pyproj.reason,
+                    }
+                },
+            )
+            self.assertIn("ai-guard unlock", rendered["hookSpecificOutput"]["permissionDecisionReason"])
+
+        ev_bash = self.adapter.parse("pre-shell", _load_fixture("codex", "pre-tool-bash.json"))
+        self.assertEqual(
+            ev_bash,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="cat pyproject.toml"),
+        )
+        self.assertEqual(
+            self.adapter.render("PreShell", evaluate_event(ev_bash, self.policy)),  # type: ignore[arg-type]
+            "",
+        )
+
+        ev_noverify = self.adapter.parse("pre-shell", _load_fixture("codex", "pre-tool-no-verify.json"))
+        self.assertEqual(
+            ev_noverify,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="git commit --no-verify -m x"),
+        )
+        nv_out = json.loads(self.adapter.render("PreShell", evaluate_event(ev_noverify, self.policy)))  # type: ignore[arg-type]
+        self.assertEqual(nv_out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("ai-guard verify", nv_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+        ev_unlock = self.adapter.parse("pre-shell", _load_fixture("codex", "pre-tool-unlock.json"))
+        self.assertEqual(
+            ev_unlock,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="ai-guard unlock"),
+        )
+        unlock_out = json.loads(self.adapter.render("PreShell", evaluate_event(ev_unlock, self.policy)))  # type: ignore[arg-type]
+        self.assertEqual(unlock_out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn(
+            "Run this human-only command directly in your own terminal.",
+            unlock_out["hookSpecificOutput"]["permissionDecisionReason"],
+        )
+
+        ev_post = self.adapter.parse("post-edit", _load_fixture("codex", "post-tool-apply-patch.json"))
+        self.assertEqual(
+            ev_post,
+            Event(kind="PostEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+        self.assertEqual(self.adapter.render("PostEdit", Decision("neutral")), "")
+        self.assertEqual(
+            json.loads(self.adapter.render("PostEdit", Decision("deny", "found # noqa\n  fix: remove"))),
+            {"decision": "block", "reason": "found # noqa\n  fix: remove"},
+        )
+
+        ev_stop = self.adapter.parse("stop", _load_fixture("codex", "stop.json"))
+        self.assertEqual(
+            ev_stop,
+            Event(kind="Stop", repo_root=r"D:\work\demo", loop_guard=False),
+        )
+        ev_stop_loop = self.adapter.parse("stop", _load_fixture("codex", "stop-loop.json"))
+        self.assertEqual(
+            ev_stop_loop,
+            Event(kind="Stop", repo_root=r"D:\work\demo", loop_guard=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            stop_dec = evaluate_event(Event(kind="Stop", repo_root=str(root)), self.policy)
+            stop_out = json.loads(self.adapter.render("Stop", stop_dec))
+            self.assertEqual(stop_out["decision"], "block")
+            self.assertIn("ai-guard verify", stop_out["reason"])
+
+            loop_dec = evaluate_event(
+                Event(kind="Stop", repo_root=str(root), loop_guard=True),
+                self.policy,
+                warn=lambda _: None,
+            )
+            self.assertEqual(self.adapter.render("Stop", loop_dec), "")
+
+    def test_apply_patch_edge_cases_and_non_relevant_events(self) -> None:
+        multi_patch = (
+            "*** Begin Patch\n"
+            "*** Add File: src/new.py\n"
+            "+*** Update File: pyproject.toml\n"
+            "+x = 1\n"
+            "*** Delete File: src/old.py\n"
+            "*** Update File: /work/demo/src/app.py\n"
+            "*** Move to: pyproject.toml\n"
+            "@@\n"
+            "*** Update File: src/new.py\n"
+            "*** Update File: ../outside.py\n"
+            "*** End Patch\n"
+        )
+        ev_multi = self.adapter.parse(
+            "pre-edit",
+            {
+                "hook_event_name": "PreToolUse",
+                "cwd": "/work/demo",
+                "tool_name": "apply_patch",
+                "tool_input": {"input": multi_patch},
+            },
+        )
+        self.assertEqual(
+            ev_multi,
+            Event(
+                kind="PreEdit",
+                repo_root="/work/demo",
+                paths=("src/new.py", "src/old.py", "src/app.py", "pyproject.toml"),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            dec_rename = evaluate_event(
+                Event(kind="PreEdit", repo_root=str(root), paths=ev_multi.paths),  # type: ignore[union-attr]
+                self.policy,
+            )
+            self.assertEqual(dec_rename.action, "deny")
+            self.assertIn("pyproject.toml", dec_rename.reason)
+
+        ev_direct = self.adapter.parse(
+            "pre-edit",
+            {
+                "hook_event_name": "PreToolUse",
+                "cwd": "/work/demo",
+                "tool_name": "apply_patch",
+                "tool_input": {"file_path": "/work/demo/src/a.py", "path": "src/b.py"},
+            },
+        )
+        self.assertEqual(
+            ev_direct,
+            Event(kind="PreEdit", repo_root="/work/demo", paths=("src/a.py", "src/b.py")),
+        )
+
+        ev_str_input = self.adapter.parse(
+            "pre-edit",
+            {
+                "hook_event_name": "PreToolUse",
+                "cwd": "/work/demo",
+                "tool_name": "apply_patch",
+                "tool_input": "*** Begin Patch\n*** Update File: src/str.py\n*** End Patch\n",
+            },
+        )
+        self.assertEqual(
+            ev_str_input,
+            Event(kind="PreEdit", repo_root="/work/demo", paths=("src/str.py",)),
+        )
+
+        self.assertIsNone(
+            self.adapter.parse(
+                "pre-edit",
+                {
+                    "hook_event_name": "PreToolUse",
+                    "cwd": "/work/demo",
+                    "tool_name": "apply_patch",
+                    "tool_input": {"patch": "not a valid patch\n*** Update File:   \n"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "pre-edit",
+                {
+                    "hook_event_name": "PreToolUse",
+                    "cwd": "/work/demo",
+                    "tool_name": "read_file",
+                    "tool_input": {"file_path": "/work/demo/pyproject.toml"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "post-edit",
+                {
+                    "hook_event_name": "PostToolUse",
+                    "cwd": "/work/demo",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "echo ok"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "session-start",
+                {"hook_event_name": "SessionStart", "cwd": "/work/demo"},
+            )
+        )
+        self.assertIsNone(self.adapter.parse("pre-edit", "not-a-dict"))  # type: ignore[arg-type]
+
+    def test_shared_agents_skills_ownership_matrix(self) -> None:
+        skill_paths = [f".agents/skills/{name}/SKILL.md" for name in ("ai-kickoff", "ai-interview", "ai-review")]
+        combined_owned = enabled_owned_paths(["antigravity", "codex"])
+        self.assertEqual(len(combined_owned), len(set(combined_owned)))
+        for sp in skill_paths:
+            self.assertIn(sp, combined_owned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root, set_hooks=True)
+
+            # [antigravity, codex] -> writes both hook configs and shared .agents/skills/
+            both = _write_blueprint_file(root, harnesses=["antigravity", "codex"])
+            res_both = sync_adapters(root, both)
+            self.assertTrue(res_both.passed)
+            self.assertEqual(set(res_both.written), set(combined_owned))
+            self.assertEqual(check_adapter_drift(root, both), ())
+
+            # [antigravity] only -> removes .codex/hooks.json, retains .agents/skills/
+            ag_only = _write_blueprint_file(root, harnesses=["antigravity"])
+            drift_ag = check_adapter_drift(root, ag_only)
+            self.assertEqual([f.path for f in drift_ag], [".codex/hooks.json"])
+            self.assertEqual(drift_ag[0].hint, DRIFT_FIX_HINT)
+            res_ag = sync_adapters(root, ag_only)
+            self.assertTrue(res_ag.passed)
+            self.assertEqual(res_ag.deleted, (".codex/hooks.json",))
+            self.assertFalse((root / ".codex").exists())
+            for sp in skill_paths:
+                self.assertTrue((root / sp).is_file())
+            self.assertEqual(check_adapter_drift(root, ag_only), ())
+
+            # [codex] only -> removes .agents/hooks.json, writes .codex/hooks.json, retains .agents/skills/
+            codex_only = _write_blueprint_file(root, harnesses=["codex"])
+            drift_codex = check_adapter_drift(root, codex_only)
+            self.assertEqual({f.path for f in drift_codex}, {".codex/hooks.json", ".agents/hooks.json"})
+            self.assertTrue(all(f.hint == DRIFT_FIX_HINT for f in drift_codex))
+            res_codex = sync_adapters(root, codex_only)
+            self.assertTrue(res_codex.passed)
+            self.assertEqual(res_codex.written, (".codex/hooks.json",))
+            self.assertEqual(res_codex.deleted, (".agents/hooks.json",))
+            self.assertFalse((root / ".agents" / "hooks.json").exists())
+            for sp in skill_paths:
+                self.assertTrue((root / sp).is_file())
+            self.assertEqual(check_adapter_drift(root, codex_only), ())
+
+            # Modified shared skill triggers drift with DRIFT_FIX_HINT
+            skill_target = root / skill_paths[0]
+            original_skill = skill_target.read_text(encoding="utf-8")
+            skill_target.write_text(original_skill + "\nmanual\n", encoding="utf-8")
+            drift_mod = check_adapter_drift(root, codex_only)
+            self.assertEqual([f.path for f in drift_mod], [skill_paths[0]])
+            self.assertEqual(drift_mod[0].hint, DRIFT_FIX_HINT)
+
+            # [generic] -> deletes .codex/hooks.json AND shared .agents/skills/
+            generic_only = _write_blueprint_file(root, harnesses=["generic"])
+            drift_gen = check_adapter_drift(root, generic_only)
+            self.assertEqual({f.path for f in drift_gen}, set(self.adapter.owned_paths()))
+            self.assertTrue(all(f.hint == DRIFT_FIX_HINT for f in drift_gen))
+            res_gen = sync_adapters(root, generic_only)
+            self.assertTrue(res_gen.passed)
+            self.assertEqual(set(res_gen.deleted), set(self.adapter.owned_paths()))
+            self.assertFalse((root / ".codex").exists())
+            self.assertFalse((root / ".agents").exists())
+            self.assertEqual(check_adapter_drift(root, generic_only), ())
 
 
 class AdapterSyncDriftAndProtectionTests(unittest.TestCase):

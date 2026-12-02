@@ -1,0 +1,14 @@
+{
+  "session_id": "codex-session-001",
+  "transcript_path": "C:\\Users\\dev\\.codex\\sessions\\session-001.jsonl",
+  "cwd": "D:\\work\\demo",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5.4",
+  "permission_mode": "default",
+  "tool_name": "apply_patch",
+  "tool_use_id": "call_codex_006",
+  "tool_input": {
+    "patch": "*** Begin Patch\n*** Update File: src/demo/app.py\n@@\n-    return 'a'\n+    return 'ok'  # noqa\n*** End Patch\n"
+  },
+  "tool_response": "Success. Updated the following files:\nM src/demo/app.py\n"
+}

@@ -1,0 +1,13 @@
+{
+  "session_id": "codex-session-001",
+  "transcript_path": "C:\\Users\\dev\\.codex\\sessions\\session-001.jsonl",
+  "cwd": "D:\\work\\demo",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5.4",
+  "permission_mode": "default",
+  "tool_name": "apply_patch",
+  "tool_use_id": "call_codex_002",
+  "tool_input": {
+    "patch": "*** Begin Patch\n*** Update File: pyproject.toml\n@@\n-name = 'demo'\n+name = 'hacked'\n*** End Patch\n"
+  }
+}

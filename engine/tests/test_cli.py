@@ -860,6 +860,131 @@ class HookCliTests(unittest.TestCase):
             self.assertEqual(json.loads(out), {})
             self.assertIn("loop_guard", err)
 
+    def test_codex_fixtures_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+
+            with mock.patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")):
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "codex", "pre-edit"],
+                    _load_hook_fixture("codex", "pre-tool-pyproject.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                deny_out = json.loads(out)
+                self.assertEqual(deny_out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn("ai-guard unlock", deny_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "codex", "pre-edit"],
+                    _load_hook_fixture("codex", "pre-tool-apply-patch.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "")
+
+                abs_patch_payload = {
+                    "hook_event_name": "PreToolUse",
+                    "cwd": str(root),
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "patch": f"*** Begin Patch\n*** Update File: {root / 'pyproject.toml'}\n*** End Patch\n"
+                    },
+                }
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "codex", "pre-edit"],
+                    json.dumps(abs_patch_payload).encode("utf-8"),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny"
+                )
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "codex", "pre-shell"],
+                    _load_hook_fixture("codex", "pre-tool-bash.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "")
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "codex", "pre-shell"],
+                    _load_hook_fixture("codex", "pre-tool-no-verify.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                nv_out = json.loads(out)
+                self.assertEqual(nv_out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn("ai-guard verify", nv_out["hookSpecificOutput"]["permissionDecisionReason"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "codex", "pre-shell"],
+                    _load_hook_fixture("codex", "pre-tool-unlock.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                ask_out = json.loads(out)
+                self.assertEqual(ask_out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn(
+                    "Run this human-only command directly in your own terminal.",
+                    ask_out["hookSpecificOutput"]["permissionDecisionReason"],
+                )
+
+            # PostEdit with added # noqa blocks with actionable fix hint
+            (root / "src" / "demo" / "app.py").write_text(
+                "def greet() -> str:\n    return 'ok'  # noqa\n", encoding="utf-8"
+            )
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "codex", "post-edit"],
+                _load_hook_fixture("codex", "post-tool-apply-patch.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            post_out = json.loads(out)
+            self.assertEqual(post_out["decision"], "block")
+            self.assertIn("fix:", post_out["reason"])
+
+            # Stop in execute phase blocks; stop_hook_active=True allows with warning
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["hook", "codex", "stop"],
+                _load_hook_fixture("codex", "stop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            stop_out = json.loads(out)
+            self.assertEqual(stop_out["decision"], "block")
+            self.assertIn("ai-guard verify", stop_out["reason"])
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "codex", "stop"],
+                _load_hook_fixture("codex", "stop-loop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertIn("loop_guard", err)
+
+            # Malformed JSON on PreEdit fails closed
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["hook", "codex", "pre-edit"],
+                b"{broken",
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            bad_out = json.loads(out)
+            self.assertEqual(bad_out["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("ai-guard internal error", bad_out["hookSpecificOutput"]["permissionDecisionReason"])
+
     def test_utf8_stdin_over_cp1252_and_hook_recording(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
