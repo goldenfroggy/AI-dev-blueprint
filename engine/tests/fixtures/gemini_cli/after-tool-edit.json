@@ -1,0 +1,17 @@
+{
+  "session_id": "gemini-session-001",
+  "transcript_path": "C:\\Users\\dev\\.gemini\\tmp\\demo\\chats\\session-001.json",
+  "cwd": "D:\\work\\demo",
+  "hook_event_name": "AfterTool",
+  "timestamp": "2026-12-02T14:00:06Z",
+  "tool_name": "replace",
+  "tool_input": {
+    "file_path": "D:\\work\\demo\\src\\demo\\app.py",
+    "old_string": "return \"a\"",
+    "new_string": "return \"b\""
+  },
+  "tool_response": {
+    "llmContent": "Successfully modified file: D:\\work\\demo\\src\\demo\\app.py",
+    "returnDisplay": "Updated src/demo/app.py"
+  }
+}

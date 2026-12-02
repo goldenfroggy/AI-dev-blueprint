@@ -1,0 +1,11 @@
+{
+  "session_id": "gemini-session-001",
+  "transcript_path": "C:\\Users\\dev\\.gemini\\tmp\\demo\\chats\\session-001.json",
+  "cwd": "D:\\work\\demo",
+  "hook_event_name": "BeforeTool",
+  "timestamp": "2026-12-02T14:00:03Z",
+  "tool_name": "run_shell_command",
+  "tool_input": {
+    "command": "cat pyproject.toml"
+  }
+}

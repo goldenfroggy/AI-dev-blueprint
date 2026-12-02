@@ -689,6 +689,177 @@ class HookCliTests(unittest.TestCase):
             self.assertEqual(code, cli.EXIT_OK)
             self.assertEqual(json.loads(out), {})
 
+    def test_shared_hook_plumbing_cwd_fallbacks_and_pre_event_aliases(self) -> None:
+        for pre_name in (
+            "pre-edit",
+            "pre-shell",
+            "pre-tool",
+            "PreToolUse",
+            "before-tool",
+            "BeforeTool",
+            "before-shell",
+            "beforeShellExecution",
+            "tool.execute.before",
+        ):
+            with self.subTest(pre_name=pre_name):
+                self.assertTrue(cli._is_pre_event(pre_name))
+
+        for non_pre in (
+            "post-edit",
+            "post-tool",
+            "after-tool",
+            "afterFileEdit",
+            "stop",
+            "after-agent",
+            "session.idle",
+        ):
+            with self.subTest(non_pre=non_pre):
+                self.assertFalse(cli._is_pre_event(non_pre))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+            other = Path(tmp) / "other"
+            other.mkdir()
+            self.assertEqual(cli._candidate_hook_cwd({"cwd": str(root)}), root)
+            self.assertEqual(cli._candidate_hook_cwd({"workspacePaths": [str(root)]}), root)
+            self.assertEqual(cli._candidate_hook_cwd({"workspace_roots": [str(root)]}), root)
+            self.assertEqual(cli._candidate_hook_cwd({"worktree": str(root)}), root)
+            self.assertEqual(cli._candidate_hook_cwd({"directory": str(root)}), root)
+
+            for key, value in (
+                ("workspace_roots", [str(root)]),
+                ("worktree", str(root)),
+                ("directory", str(root)),
+            ):
+                with self.subTest(fallback_key=key):
+                    payload = {
+                        "hook_event_name": "BeforeTool",
+                        key: value,
+                        "tool_name": "replace",
+                        "tool_input": {"file_path": str(root / "pyproject.toml")},
+                    }
+                    code, out, err = _run_hook_in_dir(
+                        other,
+                        ["hook", "gemini_cli", "pre-edit"],
+                        json.dumps(payload).encode("utf-8"),
+                    )
+                    self.assertEqual(code, cli.EXIT_OK)
+                    self.assertEqual(err, "")
+                    parsed = json.loads(out)
+                    self.assertEqual(parsed["decision"], "deny")
+                    self.assertIn("ai-guard unlock", parsed["reason"])
+
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["hook", "gemini_cli", "before-tool"],
+                b"{broken",
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            bad_out = json.loads(out)
+            self.assertEqual(bad_out["decision"], "deny")
+            self.assertIn("ai-guard internal error", bad_out["reason"])
+
+    def test_gemini_cli_fixtures_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(Path(tmp))
+
+            with mock.patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")):
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "gemini_cli", "pre-edit"],
+                    _load_hook_fixture("gemini_cli", "before-tool-pyproject.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                deny_out = json.loads(out)
+                self.assertEqual(deny_out["decision"], "deny")
+                self.assertIn("ai-guard unlock", deny_out["reason"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "gemini_cli", "pre-edit"],
+                    _load_hook_fixture("gemini_cli", "before-tool-write.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out), {})
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "gemini_cli", "pre-edit"],
+                    _load_hook_fixture("gemini_cli", "before-tool-replace.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out), {})
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "gemini_cli", "pre-shell"],
+                    _load_hook_fixture("gemini_cli", "before-tool-shell.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out), {})
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "gemini_cli", "pre-shell"],
+                    _load_hook_fixture("gemini_cli", "before-tool-no-verify.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                nv_out = json.loads(out)
+                self.assertEqual(nv_out["decision"], "deny")
+                self.assertIn("ai-guard verify", nv_out["reason"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "gemini_cli", "pre-shell"],
+                    _load_hook_fixture("gemini_cli", "before-tool-unlock.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                ask_out = json.loads(out)
+                self.assertEqual(ask_out["decision"], "ask")
+                self.assertIn("human", ask_out["reason"].lower())
+
+            # PostEdit with added # noqa blocks with actionable fix hint
+            (root / "src" / "demo" / "app.py").write_text(
+                "def greet() -> str:\n    return 'ok'  # noqa\n", encoding="utf-8"
+            )
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "gemini_cli", "post-edit"],
+                _load_hook_fixture("gemini_cli", "after-tool-edit.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            post_out = json.loads(out)
+            self.assertEqual(post_out["decision"], "deny")
+            self.assertIn("fix:", post_out["reason"])
+
+            # Stop in execute phase blocks; stop_hook_active=True allows with warning
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["hook", "gemini_cli", "stop"],
+                _load_hook_fixture("gemini_cli", "after-agent.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            stop_out = json.loads(out)
+            self.assertEqual(stop_out["decision"], "deny")
+            self.assertIn("ai-guard verify", stop_out["reason"])
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "gemini_cli", "stop"],
+                _load_hook_fixture("gemini_cli", "after-agent-loop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out), {})
+            self.assertIn("loop_guard", err)
+
     def test_utf8_stdin_over_cp1252_and_hook_recording(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
