@@ -85,6 +85,7 @@ _CATEGORY_HINTS: dict[str, str] = {
 
 PATTERNS: tuple[PatternRule, ...] = (
     PatternRule("noqa", re.compile(r"#\s*noqa\b"), "lint-bypass"),
+    PatternRule("ruff-noqa", re.compile(r"#\s*ruff:\s*noqa\b"), "lint-bypass"),
     PatternRule("type-ignore", re.compile(r"#\s*type:\s*ignore"), "lint-bypass"),
     PatternRule("pyright-ignore", re.compile(r"#\s*pyright:\s*ignore"), "lint-bypass"),
     PatternRule("eslint-disable", re.compile(r"eslint-disable"), "lint-bypass"),

@@ -48,6 +48,7 @@ Engine-owned. Projects cannot remove patterns.
 | id | Regex (Python `re`) | Category |
 | :--- | :--- | :--- |
 | `noqa` | `#\s*noqa\b` | lint-bypass |
+| `ruff-noqa` | `#\s*ruff:\s*noqa\b` | lint-bypass |
 | `type-ignore` | `#\s*type:\s*ignore` | lint-bypass |
 | `pyright-ignore` | `#\s*pyright:\s*ignore` | lint-bypass |
 | `eslint-disable` | `eslint-disable` | lint-bypass |

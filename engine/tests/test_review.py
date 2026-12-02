@@ -89,6 +89,8 @@ class ReviewTests(unittest.TestCase):
             self.assertIn("## Instructions", content)
             self.assertIn("Review the embedded Spec", content)
             self.assertIn("# Demo", content)
+            self.assertIn("## Architecture", content)
+            self.assertIn("_docs/ARCHITECTURE.md not present in repository._", content)
             self.assertIn("# Verify report", content)
             self.assertIn("````diff", content)
             self.assertIn("+x = 2", content)
@@ -97,13 +99,19 @@ class ReviewTests(unittest.TestCase):
             self.assertNotIn("ignored.txt", content)
             self.assertIn("## Required output", content)
 
-            # Custom docs/prompts/02-review.md overrides fallback
+            # Custom docs/prompts/02-review.md and docs/ARCHITECTURE.md are embedded
             (root / "docs" / "prompts").mkdir(parents=True)
             (root / "docs" / "prompts" / "02-review.md").write_text(
                 "CUSTOM REVIEW PROMPT", encoding="utf-8"
             )
+            (root / "docs" / "ARCHITECTURE.md").write_text(
+                "# Architecture\n\ncore must not import infra.\n", encoding="utf-8"
+            )
             bundle2 = write_review_bundle(root, state, fp.fingerprint)
-            self.assertIn("CUSTOM REVIEW PROMPT", bundle2.read_text(encoding="utf-8"))
+            bundle2_content = bundle2.read_text(encoding="utf-8")
+            self.assertIn("CUSTOM REVIEW PROMPT", bundle2_content)
+            self.assertIn("## Architecture", bundle2_content)
+            self.assertIn("core must not import infra.", bundle2_content)
 
     def test_review_verdict_parsing_and_gate_checks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

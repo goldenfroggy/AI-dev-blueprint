@@ -46,6 +46,14 @@ class ToolMissingError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class GateRunResult:
+    """Execution outcome for a passed engine gate recorded in REPORT.md."""
+
+    name: str
+    seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class CheckRunResult:
     """Execution outcome for a single stack check."""
 
@@ -76,6 +84,7 @@ class ReportData:
     task: str
     tier: str
     checks: tuple[str, ...]
+    gates: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +199,7 @@ def write_report(
     task: str,
     tier: str,
     results: Sequence[CheckRunResult],
+    gates: Sequence[GateRunResult] = (),
     created: str | None = None,
 ) -> Path:
     """Write .verify/REPORT.md with front-matter and timing summary."""
@@ -209,6 +219,7 @@ def write_report(
             "fingerprint": fingerprint,
             "task": task,
             "tier": tier,
+            "gates": [item.name for item in gates],
             "checks": [item.name for item in results],
         }
     )
@@ -218,9 +229,24 @@ def write_report(
         "",
         "All checks passed.",
         "",
-        "| check | seconds |",
-        "| :--- | ---: |",
     ]
+    if gates:
+        body_lines.extend(
+            [
+                "| gate | status | seconds |",
+                "| :--- | :--- | ---: |",
+            ]
+        )
+        for gate in gates:
+            body_lines.append(f"| {gate.name} | pass | {gate.seconds:.1f} |")
+        body_lines.append("")
+
+    body_lines.extend(
+        [
+            "| check | seconds |",
+            "| :--- | ---: |",
+        ]
+    )
     for item in results:
         body_lines.append(f"| {item.name} | {item.seconds:.1f} |")
     body = "\n".join(body_lines) + "\n"
@@ -245,6 +271,10 @@ def read_report(repo_root: Path) -> ReportData:
         if not isinstance(val, str) or not val:
             raise FrontmatterError(f"{target}: missing or invalid string key {key!r}")
 
+    gates_val = data.get("gates")
+    if gates_val is not None and not isinstance(gates_val, list):
+        raise FrontmatterError(f"{target}: invalid list key 'gates'")
+
     checks_val = data.get("checks")
     if not isinstance(checks_val, list):
         raise FrontmatterError(f"{target}: missing or invalid list key 'checks'")
@@ -257,6 +287,7 @@ def read_report(repo_root: Path) -> ReportData:
         task=str(data["task"]),
         tier=str(data["tier"]),
         checks=tuple(checks_val),
+        gates=tuple(gates_val) if gates_val is not None else (),
     )
 
 
@@ -271,7 +302,9 @@ def run_verify(
     runner: CommandRunner | None = None,
 ) -> VerifyResult:
     """Run guardrails, optional task gates, stack checks, and write REPORT.md."""
+    guardrail_start = time.monotonic()
     guardrail_findings = check_repo(repo_root, policy, mode="working")
+    guardrail_elapsed = time.monotonic() - guardrail_start
     if has_blocking_findings(guardrail_findings):
         delete_report(repo_root)
         return VerifyResult(
@@ -284,11 +317,17 @@ def run_verify(
             fingerprint=None,
         )
 
+    passed_gates: list[GateRunResult] = [
+        GateRunResult(name="guardrails", seconds=guardrail_elapsed),
+    ]
+
     state = load_state(repo_root)
     task_findings: tuple[Finding, ...] = ()
     active_task_gate = run_task_gate if task_gate is None else task_gate
     if state.phase != "idle":
+        gate_start = time.monotonic()
         task_findings = tuple(active_task_gate(repo_root, policy, state))
+        gate_elapsed = time.monotonic() - gate_start
         if has_blocking_findings(task_findings):
             delete_report(repo_root)
             return VerifyResult(
@@ -300,6 +339,13 @@ def run_verify(
                 report_path=None,
                 fingerprint=None,
             )
+        if state.tier == 2:
+            gate_name = "spec-gate"
+        elif state.tier == 1:
+            gate_name = "tier1-budget"
+        else:
+            gate_name = "task-gate"
+        passed_gates.append(GateRunResult(name=gate_name, seconds=gate_elapsed))
 
     try:
         stack_result = run_stack_checks(
@@ -344,6 +390,7 @@ def run_verify(
         task=state.task_id if state.task_id is not None else "none",
         tier=str(state.tier) if state.tier is not None else "none",
         results=stack_result.results,
+        gates=tuple(passed_gates),
     )
     return VerifyResult(
         passed=True,

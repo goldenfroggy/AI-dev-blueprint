@@ -106,6 +106,9 @@ fingerprint: <sha256>   (copy into REVIEW.md as diff_sha256)
 ## Spec
 <full spec file>
 
+## Architecture
+<contents of docs/ARCHITECTURE.md, or a short note if absent>
+
 ## Verify report
 <contents of .verify/REPORT.md>
 

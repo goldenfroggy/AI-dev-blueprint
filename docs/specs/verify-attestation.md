@@ -80,6 +80,9 @@ head: 3f2a...
 fingerprint: 9b1c...
 task: 20261128-1600-login
 tier: 2
+gates:
+  - guardrails
+  - spec-gate
 checks:
   - ruff-lint
   - ruff-format
@@ -91,12 +94,17 @@ checks:
 
 All checks passed.
 
+| gate | status | seconds |
+| :--- | :--- | ---: |
+| guardrails | pass | 0.1 |
+| spec-gate | pass | 0.1 |
+
 | check | seconds |
 | :--- | ---: |
 | ruff-lint | 0.4 |
 ```
 
-`task` is `none` and `tier` is `none` in idle. When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`.
+`task` is `none` and `tier` is `none` in idle. `gates` records passed engine gates (`guardrails`, plus `spec-gate` in Tier 2 or `tier1-budget` in Tier 1). When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`.
 
 ### 2.5 `check --staged` (pre-commit pipeline)
 
