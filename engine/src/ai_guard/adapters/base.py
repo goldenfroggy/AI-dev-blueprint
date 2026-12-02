@@ -152,18 +152,23 @@ def relativize_repo_path(repo_root: str, raw_path: str) -> str | None:
 def resolve_repo_root(
     payload: Mapping[str, Any],
     *,
-    workspace_fallback: bool = False,
+    workspace_fallback: bool = True,
 ) -> str:
-    """Resolve repo_root from payload cwd, optional workspacePaths[0], or process cwd."""
+    """Resolve repo_root from payload cwd, workspace fallbacks, or process cwd."""
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd.strip():
         return cwd.strip()
     if workspace_fallback:
-        workspaces = payload.get("workspacePaths")
-        if isinstance(workspaces, list):
-            for entry in workspaces:
-                if isinstance(entry, str) and entry.strip():
-                    return entry.strip()
+        for list_key in ("workspacePaths", "workspace_roots"):
+            workspaces = payload.get(list_key)
+            if isinstance(workspaces, list):
+                for entry in workspaces:
+                    if isinstance(entry, str) and entry.strip():
+                        return entry.strip()
+        for str_key in ("worktree", "directory"):
+            val = payload.get(str_key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
     return str(Path(os.getcwd()))
 
 

@@ -21,8 +21,9 @@ from ai_guard.adapters import (
     sync_adapters,
 )
 from ai_guard.adapters.antigravity import AntigravityAdapter
-from ai_guard.adapters.base import GENERATED_MARKER, relativize_repo_path
+from ai_guard.adapters.base import GENERATED_MARKER, relativize_repo_path, resolve_repo_root
 from ai_guard.adapters.claude import ClaudeAdapter
+from ai_guard.adapters.gemini_cli import GeminiCliAdapter
 from ai_guard.adapters.generic import GenericAdapter
 from ai_guard.core.ci import format_ci_result, run_ci
 from ai_guard.core.events import Decision, Event
@@ -115,20 +116,99 @@ def _init_repo(root: Path, *, set_hooks: bool = False) -> Path:
 
 class AdapterRegistryAndBaseTests(unittest.TestCase):
     def test_registry_and_helpers(self) -> None:
-        self.assertEqual(KNOWN_HARNESSES, frozenset({"generic", "claude", "antigravity"}))
+        self.assertEqual(
+            KNOWN_HARNESSES,
+            frozenset({"generic", "claude", "antigravity", "gemini_cli"}),
+        )
         self.assertIsInstance(get_adapter("generic"), GenericAdapter)
         self.assertIsInstance(get_adapter("claude"), ClaudeAdapter)
         self.assertIsInstance(get_adapter("antigravity"), AntigravityAdapter)
-        self.assertEqual(set(ADAPTER_REGISTRY), {"generic", "claude", "antigravity"})
+        self.assertIsInstance(get_adapter("gemini_cli"), GeminiCliAdapter)
+        self.assertEqual(
+            set(ADAPTER_REGISTRY),
+            {"generic", "claude", "antigravity", "gemini_cli"},
+        )
 
         with self.assertRaises(KeyError):
             get_adapter("unknown")
 
-        owned = enabled_owned_paths(["generic", "claude", "antigravity"])
+        owned = enabled_owned_paths(["generic", "claude", "antigravity", "gemini_cli"])
         self.assertIn("CLAUDE.md", owned)
         self.assertIn(".claude/settings.json", owned)
         self.assertIn(".agents/hooks.json", owned)
+        self.assertIn("GEMINI.md", owned)
+        self.assertIn(".gemini/settings.json", owned)
         self.assertEqual(len(owned), len(set(owned)))
+
+    def test_resolve_repo_root_fallbacks(self) -> None:
+        self.assertEqual(
+            resolve_repo_root(
+                {
+                    "cwd": " /repo/cwd ",
+                    "workspacePaths": ["/repo/ag"],
+                    "workspace_roots": ["/repo/cursor"],
+                    "worktree": "/repo/wt",
+                    "directory": "/repo/dir",
+                }
+            ),
+            "/repo/cwd",
+        )
+        self.assertEqual(
+            resolve_repo_root(
+                {
+                    "cwd": "   ",
+                    "workspacePaths": ["", "/repo/ag"],
+                    "workspace_roots": ["/repo/cursor"],
+                    "worktree": "/repo/wt",
+                    "directory": "/repo/dir",
+                }
+            ),
+            "/repo/ag",
+        )
+        self.assertEqual(
+            resolve_repo_root(
+                {
+                    "workspacePaths": ["   "],
+                    "workspace_roots": [" ", "/repo/cursor"],
+                    "worktree": "/repo/wt",
+                    "directory": "/repo/dir",
+                }
+            ),
+            "/repo/cursor",
+        )
+        self.assertEqual(
+            resolve_repo_root(
+                {
+                    "workspace_roots": [],
+                    "worktree": " /repo/wt ",
+                    "directory": "/repo/dir",
+                }
+            ),
+            "/repo/wt",
+        )
+        self.assertEqual(
+            resolve_repo_root(
+                {
+                    "worktree": "",
+                    "directory": " /repo/dir ",
+                }
+            ),
+            "/repo/dir",
+        )
+        with mock.patch("ai_guard.adapters.base.os.getcwd", return_value="/proc/cwd"):
+            self.assertEqual(resolve_repo_root({}), str(Path("/proc/cwd")))
+            self.assertEqual(
+                resolve_repo_root(
+                    {
+                        "workspacePaths": ["/repo/ag"],
+                        "workspace_roots": ["/repo/cursor"],
+                        "worktree": "/repo/wt",
+                        "directory": "/repo/dir",
+                    },
+                    workspace_fallback=False,
+                ),
+                str(Path("/proc/cwd")),
+            )
 
     def test_generic_adapter(self) -> None:
         adapter = GenericAdapter()
@@ -545,6 +625,246 @@ class AntigravityAdapterTests(unittest.TestCase):
             },
         )
         self.assertIsNone(unknown)
+
+
+class GeminiCliAdapterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = GeminiCliAdapter()
+        self.policy = _policy(["gemini_cli"])
+
+    def test_generated_files_snapshot_and_determinism(self) -> None:
+        files_first = self.adapter.files(self.policy)
+        files_second = self.adapter.files(self.policy)
+        self.assertEqual(files_first, files_second)
+        self.assertEqual(tuple(files_first.keys()), self.adapter.owned_paths())
+
+        gemini_md = files_first["GEMINI.md"]
+        self.assertTrue(gemini_md.startswith(GENERATED_MARKER))
+        self.assertIn("@AGENTS.md", gemini_md)
+
+        settings = json.loads(files_first[".gemini/settings.json"])
+        self.assertEqual(
+            settings,
+            {
+                "hooks": {
+                    "BeforeTool": [
+                        {
+                            "matcher": "write_file|replace",
+                            "hooks": [
+                                {
+                                    "name": "ai-guard-pre-edit",
+                                    "type": "command",
+                                    "command": "ai-guard hook gemini_cli pre-edit",
+                                    "timeout": 10000,
+                                }
+                            ],
+                        },
+                        {
+                            "matcher": "run_shell_command",
+                            "hooks": [
+                                {
+                                    "name": "ai-guard-pre-shell",
+                                    "type": "command",
+                                    "command": "ai-guard hook gemini_cli pre-shell",
+                                    "timeout": 10000,
+                                }
+                            ],
+                        },
+                    ],
+                    "AfterTool": [
+                        {
+                            "matcher": "write_file|replace",
+                            "hooks": [
+                                {
+                                    "name": "ai-guard-post-edit",
+                                    "type": "command",
+                                    "command": "ai-guard hook gemini_cli post-edit",
+                                    "timeout": 10000,
+                                }
+                            ],
+                        }
+                    ],
+                    "AfterAgent": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "name": "ai-guard-stop",
+                                    "type": "command",
+                                    "command": "ai-guard hook gemini_cli stop",
+                                    "timeout": 30000,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+        )
+
+        claude_files = ClaudeAdapter().files(self.policy)
+        for skill in ("ai-kickoff", "ai-interview", "ai-review"):
+            self.assertEqual(
+                files_first[f".gemini/skills/{skill}/SKILL.md"],
+                claude_files[f".claude/skills/{skill}/SKILL.md"],
+            )
+
+    def test_parse_and_render_against_all_gemini_cli_fixtures(self) -> None:
+        ev_write = self.adapter.parse("pre-edit", _load_fixture("gemini_cli", "before-tool-write.json"))
+        self.assertEqual(
+            ev_write,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+        self.assertEqual(self.adapter.render("PreEdit", Decision("neutral")), "{}")
+
+        ev_replace = self.adapter.parse("pre-edit", _load_fixture("gemini_cli", "before-tool-replace.json"))
+        self.assertEqual(
+            ev_replace,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+
+        ev_pyproj = self.adapter.parse("pre-edit", _load_fixture("gemini_cli", "before-tool-pyproject.json"))
+        self.assertEqual(
+            ev_pyproj,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("pyproject.toml",)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            dec_pyproj = evaluate_event(
+                Event(kind="PreEdit", repo_root=str(root), paths=ev_pyproj.paths),  # type: ignore[union-attr]
+                self.policy,
+            )
+            rendered = json.loads(self.adapter.render("PreEdit", dec_pyproj))
+            self.assertEqual(rendered["decision"], "deny")
+            self.assertIn("ai-guard unlock", rendered["reason"])
+
+        ev_shell = self.adapter.parse("pre-shell", _load_fixture("gemini_cli", "before-tool-shell.json"))
+        self.assertEqual(
+            ev_shell,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="cat pyproject.toml"),
+        )
+        self.assertEqual(
+            self.adapter.render("PreShell", evaluate_event(ev_shell, self.policy)),  # type: ignore[arg-type]
+            "{}",
+        )
+
+        ev_noverify = self.adapter.parse("pre-shell", _load_fixture("gemini_cli", "before-tool-no-verify.json"))
+        self.assertEqual(
+            ev_noverify,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="git commit --no-verify -m x"),
+        )
+        nv_out = json.loads(self.adapter.render("PreShell", evaluate_event(ev_noverify, self.policy)))  # type: ignore[arg-type]
+        self.assertEqual(nv_out["decision"], "deny")
+        self.assertIn("ai-guard verify", nv_out["reason"])
+
+        ev_unlock = self.adapter.parse("pre-shell", _load_fixture("gemini_cli", "before-tool-unlock.json"))
+        self.assertEqual(
+            ev_unlock,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="ai-guard unlock"),
+        )
+        unlock_out = json.loads(self.adapter.render("PreShell", evaluate_event(ev_unlock, self.policy)))  # type: ignore[arg-type]
+        self.assertEqual(unlock_out["decision"], "ask")
+        self.assertIn("human", unlock_out["reason"].lower())
+
+        ev_post = self.adapter.parse("post-edit", _load_fixture("gemini_cli", "after-tool-edit.json"))
+        self.assertEqual(
+            ev_post,
+            Event(kind="PostEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+        self.assertEqual(self.adapter.render("PostEdit", Decision("neutral")), "{}")
+        self.assertEqual(
+            json.loads(self.adapter.render("PostEdit", Decision("deny", "found # noqa\n  fix: remove"))),
+            {"decision": "deny", "reason": "found # noqa\n  fix: remove"},
+        )
+
+        ev_stop = self.adapter.parse("stop", _load_fixture("gemini_cli", "after-agent.json"))
+        self.assertEqual(
+            ev_stop,
+            Event(kind="Stop", repo_root=r"D:\work\demo", loop_guard=False),
+        )
+        ev_stop_loop = self.adapter.parse("stop", _load_fixture("gemini_cli", "after-agent-loop.json"))
+        self.assertEqual(
+            ev_stop_loop,
+            Event(kind="Stop", repo_root=r"D:\work\demo", loop_guard=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            stop_dec = evaluate_event(Event(kind="Stop", repo_root=str(root)), self.policy)
+            stop_out = json.loads(self.adapter.render("Stop", stop_dec))
+            self.assertEqual(stop_out["decision"], "deny")
+            self.assertIn("ai-guard verify", stop_out["reason"])
+
+            loop_dec = evaluate_event(
+                Event(kind="Stop", repo_root=str(root), loop_guard=True),
+                self.policy,
+                warn=lambda _: None,
+            )
+            self.assertEqual(self.adapter.render("Stop", loop_dec), "{}")
+
+    def test_parse_path_fallback_unknown_tool_and_non_relevant_events(self) -> None:
+        ev = self.adapter.parse(
+            "before-tool",
+            {
+                "hook_event_name": "BeforeTool",
+                "cwd": "/work/demo",
+                "tool_name": "write_file",
+                "tool_input": {"path": "/work/demo/src/app.py"},
+            },
+        )
+        self.assertEqual(
+            ev,
+            Event(kind="PreEdit", repo_root="/work/demo", paths=("src/app.py",)),
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "pre-edit",
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": "/work/demo",
+                    "tool_name": "read_file",
+                    "tool_input": {"file_path": "/work/demo/pyproject.toml"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "post-edit",
+                {
+                    "hook_event_name": "AfterTool",
+                    "cwd": "/work/demo",
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "echo ok"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "session-start",
+                {"hook_event_name": "SessionStart", "cwd": "/work/demo"},
+            )
+        )
+        self.assertIsNone(self.adapter.parse("pre-edit", "not-a-dict"))  # type: ignore[arg-type]
+
+    def test_sync_and_stale_cleanup_for_gemini_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root, set_hooks=True)
+            gem_policy = _write_blueprint_file(root, harnesses=["gemini_cli"])
+            synced = sync_adapters(root, gem_policy)
+            self.assertTrue(synced.passed)
+            self.assertEqual(set(synced.written), set(self.adapter.owned_paths()))
+            self.assertEqual(check_adapter_drift(root, gem_policy), ())
+
+            generic_policy = _write_blueprint_file(root, harnesses=["generic"])
+            drift = check_adapter_drift(root, generic_policy)
+            self.assertEqual({f.path for f in drift}, set(self.adapter.owned_paths()))
+            self.assertTrue(all(f.hint == DRIFT_FIX_HINT for f in drift))
+
+            cleaned = sync_adapters(root, generic_policy)
+            self.assertTrue(cleaned.passed)
+            self.assertEqual(set(cleaned.deleted), set(self.adapter.owned_paths()))
+            self.assertFalse((root / "GEMINI.md").exists())
+            self.assertFalse((root / ".gemini").exists())
 
 
 class AdapterSyncDriftAndProtectionTests(unittest.TestCase):

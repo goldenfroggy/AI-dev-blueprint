@@ -27,7 +27,19 @@ UNGATED_COMMANDS = frozenset({"doctor", "hook"})
 
 _SAFE_RECORD_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _PRE_EVENT_KEYS = frozenset(
-    {"preedit", "preshell", "pre-edit", "pre-shell", "pre-tool", "pretooluse"}
+    {
+        "preedit",
+        "preshell",
+        "pre-edit",
+        "pre-shell",
+        "pre-tool",
+        "pretooluse",
+        "before-tool",
+        "beforetool",
+        "before-shell",
+        "beforeshellexecution",
+        "tool.execute.before",
+    }
 )
 
 
@@ -187,15 +199,9 @@ def _record_hook_payload(harness: str, event: str, raw_text: str) -> None:
 
 
 def _candidate_hook_cwd(payload: dict[str, object]) -> Path:
-    raw_cwd = payload.get("cwd")
-    if isinstance(raw_cwd, str) and raw_cwd.strip():
-        return Path(raw_cwd.strip())
-    workspaces = payload.get("workspacePaths")
-    if isinstance(workspaces, list):
-        for entry in workspaces:
-            if isinstance(entry, str) and entry.strip():
-                return Path(entry.strip())
-    return Path.cwd()
+    from ai_guard.adapters.base import resolve_repo_root
+
+    return Path(resolve_repo_root(payload, workspace_fallback=True))
 
 
 def _fast_find_repo_root(candidate_cwd: Path) -> Path | None:
