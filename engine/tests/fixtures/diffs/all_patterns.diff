@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1234567
 --- /dev/null
 +++ b/src/patterns.py
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +a = 1  # noqa
 +b = 2  # type: ignore[arg-type]
 +c = 3  # pyright: ignore[reportGeneralTypeIssues]
@@ -17,6 +17,8 @@ index 0000000..1234567
 +msg = "# noqa"
 +ok1 = "# noqax"
 +ok2 = "TODO without colon and type: ignore without hash"
++f = 1  # ruff: noqa: F401
++ok3 = "# ruff: noqax"
 diff --git a/src/patterns.ts b/src/patterns.ts
 new file mode 100644
 index 0000000..7654321

@@ -210,9 +210,10 @@ class ParseUnifiedDiffTests(unittest.TestCase):
 
 
 class PatternCatalogAndScanTests(unittest.TestCase):
-    def test_catalog_contains_exact_ten_patterns_and_categories(self) -> None:
+    def test_catalog_contains_exact_eleven_patterns_and_categories(self) -> None:
         expected = {
             "noqa": "lint-bypass",
+            "ruff-noqa": "lint-bypass",
             "type-ignore": "lint-bypass",
             "pyright-ignore": "lint-bypass",
             "eslint-disable": "lint-bypass",
@@ -253,6 +254,7 @@ class PatternCatalogAndScanTests(unittest.TestCase):
                 ("src/patterns.py", 10, "unittest-skip"),
                 ("src/patterns.py", 10, "js-skip-only"),
                 ("src/patterns.py", 11, "noqa"),
+                ("src/patterns.py", 14, "ruff-noqa"),
                 ("src/patterns.ts", 1, "eslint-disable"),
                 ("src/patterns.ts", 2, "ts-ignore"),
                 ("src/patterns.ts", 3, "ts-ignore"),

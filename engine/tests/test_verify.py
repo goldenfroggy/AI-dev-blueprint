@@ -128,10 +128,12 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(report.fingerprint, fp.fingerprint)
             self.assertEqual(report.task, "none")
             self.assertEqual(report.tier, "none")
+            self.assertEqual(report.gates, ("guardrails",))
             self.assertEqual(report.checks, ())
 
             raw = report_path(root).read_text(encoding="utf-8")
             self.assertIn("\nchecks:\n---\n", raw)
+            self.assertIn("| guardrails | pass |", raw)
 
     def test_write_report_includes_check_timings_table(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,10 +155,66 @@ class ReportTests(unittest.TestCase):
                 created="2026-11-29T18:00:00+07:00",
             )
             parsed = read_report(root)
+            self.assertEqual(parsed.gates, ())
             self.assertEqual(parsed.checks, ("ruff-lint", "ruff-format", "import-linter"))
             text = path.read_text(encoding="utf-8")
             self.assertIn("| ruff-lint |", text)
             self.assertIn("| import-linter |", text)
+
+    def test_run_verify_records_task_gates_in_report_for_tier1_and_tier2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            policy = _write_blueprint(root, stacks=[])
+            (root / "src").mkdir()
+            (root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "initial")
+
+            # Tier 2 execute records guardrails + spec-gate
+            save_state(root, TaskState(phase="execute", task_id="t2", tier=2))
+            res_t2 = run_verify(
+                root,
+                policy,
+                engine_version="0.1.2",
+                task_gate=lambda _r, _p, _s: (),
+            )
+            self.assertTrue(res_t2.passed)
+            rep_t2 = read_report(root)
+            self.assertEqual(rep_t2.gates, ("guardrails", "spec-gate"))
+            raw_t2 = report_path(root).read_text(encoding="utf-8")
+            self.assertIn("| guardrails | pass |", raw_t2)
+            self.assertIn("| spec-gate | pass |", raw_t2)
+
+            # Tier 1 execute records guardrails + tier1-budget
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            res_t1 = run_verify(
+                root,
+                policy,
+                engine_version="0.1.2",
+                task_gate=lambda _r, _p, _s: (),
+            )
+            self.assertTrue(res_t1.passed)
+            rep_t1 = read_report(root)
+            self.assertEqual(rep_t1.gates, ("guardrails", "tier1-budget"))
+            raw_t1 = report_path(root).read_text(encoding="utf-8")
+            self.assertIn("| tier1-budget | pass |", raw_t1)
+
+            # Legacy REPORT.md without gates key parses with gates=()
+            legacy = (
+                "---\n"
+                "engine: 0.1.1\n"
+                "created: 2026-12-01T10:00:00+07:00\n"
+                f"head: {rep_t1.head}\n"
+                f"fingerprint: {rep_t1.fingerprint}\n"
+                "task: none\n"
+                "tier: none\n"
+                "checks:\n"
+                "---\n"
+                "# Verify report\n"
+            )
+            report_path(root).write_text(legacy, encoding="utf-8")
+            self.assertEqual(read_report(root).gates, ())
 
 
 class VerifyPipelineTests(unittest.TestCase):

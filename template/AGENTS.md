@@ -43,7 +43,7 @@ Project rules for AI-assisted development, enforced by `ai-guard`.
 ## Reviewer protocol
 
 1. Start in a fresh context with no prior executor history.
-2. Read only `.verify/REVIEW_BUNDLE.md` and follow `docs/prompts/02-review.md`.
+2. Read only `.verify/REVIEW_BUNDLE.md` (embeds `docs/prompts/02-review.md`, spec, `docs/ARCHITECTURE.md`, `REPORT.md`, and diff).
 3. Write the verdict to `.verify/REVIEW.md` (`verdict: pass` or `verdict: fail`, `reviewer`, `diff_sha256`).
 
 ## Pointers

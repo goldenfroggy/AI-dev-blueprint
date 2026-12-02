@@ -15,12 +15,14 @@ from ai_guard.core.state import StateError, TaskState
 REVIEW_BUNDLE_REL_PATH = Path(".verify") / "REVIEW_BUNDLE.md"
 REVIEW_REL_PATH = Path(".verify") / "REVIEW.md"
 REVIEW_PROMPT_REL_PATH = Path("docs") / "prompts" / "02-review.md"
+ARCHITECTURE_REL_PATH = Path("docs") / "ARCHITECTURE.md"
 _REPORT_REL_PATH = Path(".verify") / "REPORT.md"
 _BINARY_SCAN_BYTES = 8000
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_MISSING_ARCHITECTURE_NOTE = "_docs/ARCHITECTURE.md not present in repository._"
 
 _FALLBACK_INSTRUCTIONS = (
-    "Review the embedded Spec, Verify report, and Diff in a fresh context.\n"
+    "Review the embedded Spec, Architecture, Verify report, and Diff in a fresh context.\n"
     "Check spec conformance, test quality, scope adherence, architecture boundaries, "
     "and clean code. Write `.verify/REVIEW.md` using the required output format below."
 )
@@ -141,6 +143,12 @@ def write_review_bundle(
         raise ReviewError(f"Spec file not found: {state.spec}")
     spec_text = spec_file.read_text(encoding="utf-8").strip()
 
+    arch_file = repo_root / ARCHITECTURE_REL_PATH
+    if arch_file.is_file():
+        arch_text = arch_file.read_text(encoding="utf-8").strip()
+    else:
+        arch_text = _MISSING_ARCHITECTURE_NOTE
+
     rep_file = repo_root / _REPORT_REL_PATH
     if not rep_file.is_file():
         raise ReviewError(".verify/REPORT.md not found; run ai-guard verify first")
@@ -158,6 +166,9 @@ def write_review_bundle(
         "",
         "## Spec",
         spec_text,
+        "",
+        "## Architecture",
+        arch_text,
         "",
         "## Verify report",
         report_text,

@@ -24,9 +24,12 @@ _subdirectory: template
 _tasks:
   - command: "git init"
     when: "{{ _copier_operation == 'copy' }}"
-  - "git config core.hooksPath .githooks"
+  - command: "git config core.hooksPath .githooks"
+    when: "{{ _copier_operation == 'copy' }}"
   - command: "uv sync"
-    when: "{{ 'python' in stacks }}"
+    when: "{{ _copier_operation == 'copy' and 'python' in stacks }}"
+  - command: "ai-guard adapters sync"
+    when: "{{ _copier_operation == 'copy' }}"
   - command: "ai-guard lock"
     when: "{{ _copier_operation == 'copy' }}"
 
@@ -59,8 +62,7 @@ enable_ci:
 ```
 
 - `_tasks` need `copier copy --trust`.
-- `ai-guard adapters sync` is added to `_tasks` in S4 (omitted in S2 because `adapters sync` is not implemented yet).
-- `_tasks` also run on `copier update`, but `lock` runs on `copy` only (`_copier_operation`, Copier ≥ 9.5; confirm in S2). Update sequence: `ai-guard unlock` → `copier update` → `ai-guard verify` → commit → `ai-guard lock` (guardrails-lock §2.5).
+- Copier 9 replays `_tasks` inside non-git temporary directories (`old_copy` / `new_copy`) during `copier update`, so all `_tasks` are gated to `_copier_operation == 'copy'`. Update sequence: `ai-guard unlock` → `copier update --trust --vcs-ref <tag>` → `ai-guard adapters sync` (if needed) → `ai-guard verify` → commit → `ai-guard lock` (projects updating from `<= template-v0.1.2` pass `--skip-tasks` once).
 - The first commit after `copy` passes the protected check because the repo has no `HEAD` yet.
 - The rendered engine range is `>=<series>,<<series with minor + 1>`, for example `>=0.1,<0.2`.
 
