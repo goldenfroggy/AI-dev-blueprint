@@ -222,6 +222,7 @@ Limitations:
 - The `PreShell` deny-list is a regex heuristic. The floor remains the authority.
 - Claude Code on Windows (observed in v2.1.333) exposes a `PowerShell` tool alongside `Bash`, while `.claude/settings.json` currently matches `Bash` only. The floor (pre-commit + CI) remains the authority; extending the Claude adapter matcher is tracked as a follow-up.
 - Copier records `git describe --tags` into `.copier-answers.yml` (`_commit`). Sharing a commit between floating `engine-vX.Y` and `template-vX.Y.Z` can record `engine-vX.Y` as `_commit`; keep template releases on a separate commit from floating engine tags so subsequent `copier update` 3-way diffs use a stable base.
+- Copier 9 replays `_tasks` inside temporary non-git directories (`old_copy`/`new_copy`) during `copier update`. All `_tasks` in `copier.yml` are gated to `_copier_operation == 'copy'` (starting in `template-v0.1.3`); projects migrating from `<= template-v0.1.2` must pass `--skip-tasks` once on `copier update`, then run `ai-guard adapters sync` and `ai-guard verify`.
 
 Resolved in S4.0:
 

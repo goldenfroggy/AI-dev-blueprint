@@ -3,10 +3,12 @@ _subdirectory: template
 _tasks:
   - command: "git init"
     when: "{{ _copier_operation == 'copy' }}"
-  - "git config core.hooksPath .githooks"
+  - command: "git config core.hooksPath .githooks"
+    when: "{{ _copier_operation == 'copy' }}"
   - command: "uv sync"
-    when: "{{ 'python' in stacks }}"
-  - "ai-guard adapters sync"
+    when: "{{ _copier_operation == 'copy' and 'python' in stacks }}"
+  - command: "ai-guard adapters sync"
+    when: "{{ _copier_operation == 'copy' }}"
   - command: "ai-guard lock"
     when: "{{ _copier_operation == 'copy' }}"
 
