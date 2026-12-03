@@ -10,22 +10,37 @@ Deterministic AI-assisted development workspace guarded by `ai-guard`.
    uv tool install "{{ engine_source }}@engine-v{{ engine_series }}#subdirectory=engine"
    ```
 
-{%- if 'python' in stacks %}
-2. Sync project dependencies:
+{%- set step = 2 -%}
+{%- if 'python' in stacks or 'typescript' in stacks %}
+{{ step }}. Install project dependencies:
 
    ```sh
+{%- if 'python' in stacks %}
    uv sync
-   ```
-
-3. Verify git hooks and environment:
-{%- else %}
-2. Verify git hooks and environment:
 {%- endif %}
+{%- if 'typescript' in stacks %}
+   npm install
+{%- endif %}
+   ```
+{%- set step = step + 1 -%}
+{%- endif %}
+
+{{ step }}. Verify git hooks and environment:
 
    ```sh
    ai-guard status
    ai-guard verify
    ```
+{%- if 'typescript' in stacks and enable_playwright %}
+{%- set step = step + 1 %}
+
+{{ step }}. Optional end-to-end tests with Playwright (artifacts go to `.verify/playwright/`):
+
+   ```sh
+   npx playwright install
+   npm run test:e2e
+   ```
+{%- endif %}
 
 ## Daily workflow
 

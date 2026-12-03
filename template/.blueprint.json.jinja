@@ -4,6 +4,12 @@
 {%- if 'python' in stacks -%}
   {%- set protected = protected + ["pyproject.toml", ".importlinter"] -%}
 {%- endif -%}
+{%- if 'typescript' in stacks -%}
+  {%- set protected = protected + ["package.json", "tsconfig.json", "biome.json", ".dependency-cruiser.cjs", "vitest.config.ts"] -%}
+  {%- if enable_playwright -%}
+    {%- set protected = protected + ["playwright.config.ts"] -%}
+  {%- endif -%}
+{%- endif -%}
 {
   "schema_version": 1,
   "engine": ">={{ engine_series }},<{{ next_minor }}",

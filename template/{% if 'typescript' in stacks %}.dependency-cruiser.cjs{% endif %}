@@ -1,0 +1,25 @@
+/** @type {import('dependency-cruiser').IConfiguration} */
+module.exports = {
+  forbidden: [
+    {
+      name: "core-no-infra-or-ui",
+      comment: "src/core must not depend on src/infra or src/ui.",
+      severity: "error",
+      from: { path: "^src/core" },
+      to: { path: "^src/(infra|ui)" },
+    },
+    {
+      name: "no-circular",
+      comment: "Circular dependencies are forbidden.",
+      severity: "error",
+      from: {},
+      to: { circular: true },
+    },
+  ],
+  options: {
+    doNotFollow: { path: "node_modules" },
+    tsPreCompilationDeps: true,
+    tsConfig: { fileName: "./tsconfig.json" },
+    includeOnly: "^src",
+  },
+};

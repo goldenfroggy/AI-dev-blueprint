@@ -5,7 +5,7 @@ You are acting as `[Planner]` for initial project kickoff. Do not write applicat
 ## Inputs
 
 - Human's project brief and constraints.
-- Existing `docs/ARCHITECTURE.md`, `docs/FEATURE_MAP.md`, and `.importlinter` (if present).
+- Existing `docs/ARCHITECTURE.md`, `docs/FEATURE_MAP.md`, `.importlinter` (if Python), and `.dependency-cruiser.cjs` (if TypeScript).
 
 ## Process
 
@@ -15,5 +15,5 @@ You are acting as `[Planner]` for initial project kickoff. Do not write applicat
    - Module map (`core`, `infra`, `ui`, or project-specific layers).
    - Forbidden cross-import rules and data flow boundaries.
 3. Seed `docs/FEATURE_MAP.md` with the planned milestones/features (`planned`).
-4. Propose any `.importlinter` boundary updates needed to enforce the module map.
-   - Remember: `.importlinter` is protected; present the proposed diff so the human can run `ai-guard unlock`, apply it, `ai-guard verify`, `git commit`, and `ai-guard lock`.
+4. Propose any `.importlinter` / `.dependency-cruiser.cjs` boundary updates needed to enforce the module map.
+   - Remember: `.importlinter` and `.dependency-cruiser.cjs` are protected; present the proposed diff so the human can run `ai-guard unlock`, apply it, `ai-guard verify`, `git commit`, and `ai-guard lock`.

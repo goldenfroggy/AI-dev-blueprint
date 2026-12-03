@@ -15,6 +15,19 @@ jobs:
 {%- if 'python' in stacks %}
       - run: uv sync
 {%- endif %}
+{%- if 'typescript' in stacks %}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install TypeScript dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+{%- endif %}
       - name: Resolve base
         id: base
         shell: bash
