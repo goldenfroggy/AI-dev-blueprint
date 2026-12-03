@@ -378,6 +378,74 @@ class CliSkeletonTests(unittest.TestCase):
                         except OSError:
                             pass
 
+    def test_doctor_cli_extended_harnesses_local_and_ci(self) -> None:
+        from ai_guard.adapters import sync_adapters
+        from ai_guard.core.lock import lock_repo, unlock_repo
+        from ai_guard.core.policy import load_policy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                _init_git_repo(root)
+                subprocess.run(
+                    ["git", "config", "core.hooksPath", ".githooks"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                _write_blueprint(
+                    root,
+                    {"harnesses": ["gemini_cli", "codex", "cursor", "opencode"]},
+                )
+                (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                lock_repo(root, policy)
+
+                with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"):
+                    code, stdout, stderr = _run_in_dir(root, ["doctor"])
+                    self.assertEqual(code, cli.EXIT_OK, stdout)
+                    self.assertEqual(stderr, "")
+                    for harness in ("gemini_cli", "codex", "cursor", "opencode"):
+                        self.assertIn(f"[ok] harness:{harness}:", stdout)
+                    for policy_warn in (
+                        "gemini-cli-policy",
+                        "codex-policy",
+                        "cursor-policy",
+                        "opencode-policy",
+                    ):
+                        self.assertIn(f"[warn] {policy_warn}:", stdout)
+
+                    ci_code, ci_stdout, ci_stderr = _run_in_dir(root, ["doctor", "--ci"])
+                    self.assertEqual(ci_code, cli.EXIT_OK, ci_stdout)
+                    self.assertEqual(ci_stderr, "")
+                    self.assertIn("[ok] adapter-drift:", ci_stdout)
+                    self.assertNotIn("gemini-cli-policy", ci_stdout)
+                    self.assertNotIn("opencode-policy", ci_stdout)
+
+                    unlock_repo(root, policy)
+                    (root / ".opencode" / "plugins" / "ai-guard.js").write_text(
+                        "// broken\n", encoding="utf-8"
+                    )
+                    (root / ".cursor" / "hooks.json").write_text(
+                        json.dumps({"version": 2, "hooks": {}}), encoding="utf-8"
+                    )
+                    lock_repo(root, policy)
+
+                    bad_code, bad_stdout, bad_stderr = _run_in_dir(root, ["doctor"])
+                    self.assertEqual(bad_code, cli.EXIT_FAIL, bad_stdout)
+                    self.assertEqual(bad_stderr, "")
+                    self.assertIn("[fail] harness:opencode:", bad_stdout)
+                    self.assertIn("[fail] harness:cursor:", bad_stdout)
+            finally:
+                for dirpath, _dirnames, filenames in os.walk(root):
+                    for filename in filenames:
+                        try:
+                            os.chmod(Path(dirpath) / filename, 0o644)
+                        except OSError:
+                            pass
+
     def test_internal_error_returns_four(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -139,9 +139,9 @@ Harness tiers:
 
 | Tier | Harnesses | Active layers |
 | :--- | :--- | :--- |
-| Native hooks | Antigravity, Claude Code (MVP). Gemini CLI, Cursor (S6; verify support first) | L0–L6 |
-| Permission or sandbox only | Codex CLI (S6; verify support first) | L0, L1, L3–L6 |
-| None | Aider, web chat, unknown harnesses | L0 (if `AGENTS.md` is read), L1, L4–L6 |
+| Native hooks | Antigravity, Claude Code, Gemini CLI, Codex CLI, Cursor | L0–L6 |
+| Native hooks (local JS plugin) | OpenCode (`.opencode/plugins/ai-guard.js`) | L0–L6 |
+| None | Aider, web chat, unknown harnesses (`generic`) | L0 (if `AGENTS.md` is read), L1, L4–L6 |
 
 ## 8. Canonical events
 
@@ -196,7 +196,10 @@ stateDiagram-v2
 | generic | S4 | Floor only; no generated files |
 | Claude Code | S4 | `.claude/settings.json` hooks, `CLAUDE.md`, `.claude/skills/` |
 | Antigravity | S4 | `.agents/hooks.json`, `.agents/skills/`; reads `AGENTS.md` natively |
-| Gemini CLI, Codex CLI, Cursor | S6 | Classify tier after checking current docs; capture real payload fixtures |
+| Gemini CLI | S6 | `.gemini/settings.json` hooks (`BeforeTool`/`AfterTool`/`AfterAgent`), `GEMINI.md` (`@AGENTS.md`), `.gemini/skills/` |
+| Codex CLI | S6 | `.codex/hooks.json` hooks (`PreToolUse`/`PostToolUse`/`Stop`), `.agents/skills/`; reads `AGENTS.md` natively |
+| Cursor | S6 | `.cursor/hooks.json` (`version: 1`, `failClosed: true`), `.cursor/skills/`; reads `AGENTS.md` natively |
+| OpenCode | S6 | `.opencode/plugins/ai-guard.js` (zero-dependency ESM plugin), `.opencode/skills/`; reads `AGENTS.md` natively |
 
 ## 13. Decisions
 
@@ -223,6 +226,10 @@ Limitations:
 - Claude Code on Windows (observed in v2.1.333) exposes a `PowerShell` tool alongside `Bash`, while `.claude/settings.json` currently matches `Bash` only. The floor (pre-commit + CI) remains the authority; extending the Claude adapter matcher is tracked as a follow-up.
 - Copier records `git describe --tags` into `.copier-answers.yml` (`_commit`). Sharing a commit between floating `engine-vX.Y` and `template-vX.Y.Z` can record `engine-vX.Y` as `_commit`; keep template releases on a separate commit from floating engine tags so subsequent `copier update` 3-way diffs use a stable base.
 - Copier 9 replays `_tasks` inside temporary non-git directories (`old_copy`/`new_copy`) during `copier update`. All `_tasks` in `copier.yml` are gated to `_copier_operation == 'copy'` (starting in `template-v0.1.3`); projects migrating from `<= template-v0.1.2` must pass `--skip-tasks` once on `copier update`, then run `ai-guard adapters sync` and `ai-guard verify`.
+- Gemini CLI `timeout` in `.gemini/settings.json` is in milliseconds (`10000`/`30000`); `adapters sync` overwrites project `.gemini/settings.json`, and user-level folder trust or `--yolo` remains L3.
+- Codex CLI ignores `.codex/hooks.json` in untrusted projects or after hook hash drift, and `apply_patch` hook dispatch varies across Codex CLI releases (`doctor` warns with `fix:`; the floor still enforces). Because Codex `PreToolUse` `ask` support is unverified across versions, `ask` renders as `"permissionDecision": "deny"` instructing the human to run the command directly in their terminal.
+- Cursor `afterFileEdit` cannot return feedback (findings surface at `stop` and `ai-guard verify`); user-level Auto-Run / Allowlist settings remain L3.
+- OpenCode `tool.execute.before` has no interactive confirmation API, so `ask` renders as `{"action": "deny"}` instructing the human to run the command directly in their terminal; user `opencode.json` `permission` rules remain user-managed (never modified by `adapters sync`).
 
 Resolved in S4.0:
 
@@ -234,6 +241,6 @@ Resolved in S5.0:
 
 4. Blueprint repository (`goldenfroggy/AI-guard`) switched to public so generated project CI workflows install `ai-guard` from git tags without authentication tokens.
 
-Open items (resolve during S6):
+Resolved in S6:
 
-5. Hook and permission capabilities of Gemini CLI, Codex CLI and Cursor.
+5. Verified official hook, plugin, and permission docs (2026-12-02) and implemented `gemini_cli`, `codex`, `cursor`, and `opencode` adapters (`docs/specs/adapters-extended.md`) with doc-verified synthetic payload fixtures (`engine/tests/fixtures/{gemini_cli,codex,cursor,opencode}/`). Live payload capture via `AI_GUARD_HOOK_RECORD` remains a non-blocking hardening follow-up as each CLI is tested live.

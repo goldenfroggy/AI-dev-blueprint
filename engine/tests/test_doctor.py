@@ -548,6 +548,175 @@ class DoctorTests(unittest.TestCase):
             finally:
                 _make_tree_writable(base)
 
+    def test_healthy_local_repo_with_all_extended_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(
+                    root,
+                    {"harnesses": ["gemini_cli", "codex", "cursor", "opencode"]},
+                )
+                (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+                policy = load_policy(root)
+                self.assertTrue(sync_adapters(root, policy).passed)
+                lock_repo(root, policy)
+
+                res = run_doctor(
+                    root,
+                    engine_version="0.1.5",
+                    probes=_healthy_probes(base),
+                )
+                report = self._assert_actionable(res)
+                self.assertTrue(res.passed, report)
+                by_name = {c.name: c for c in res.checks}
+                for expected_ok in (
+                    "engine",
+                    "git",
+                    "uv",
+                    "hooks-path",
+                    "protected-files",
+                    "filesystem",
+                    "adapter-drift",
+                    "harness:gemini_cli",
+                    "harness:codex",
+                    "harness:cursor",
+                    "harness:opencode",
+                    "task-state",
+                ):
+                    self.assertEqual(by_name[expected_ok].status, "ok", expected_ok)
+
+                for expected_warn in (
+                    "gemini-cli-policy",
+                    "codex-policy",
+                    "cursor-policy",
+                    "opencode-policy",
+                ):
+                    self.assertEqual(by_name[expected_warn].status, "warn", expected_warn)
+                self.assertEqual(self._by_name(res, "antigravity-policy"), [])
+                self.assertIn("Summary: 12 ok, 4 warn, 0 fail", report)
+
+                ci_res = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.5",
+                    probes=_healthy_probes(base),
+                )
+                ci_report = self._assert_actionable(ci_res)
+                self.assertTrue(ci_res.passed, ci_report)
+                self.assertEqual(
+                    [c.name for c in ci_res.checks],
+                    ["engine", "git", "uv", "adapter-drift"],
+                )
+            finally:
+                _make_tree_writable(base)
+
+    def test_extended_harnesses_missing_and_invalid_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(
+                    root,
+                    {"harnesses": ["gemini_cli", "codex", "cursor", "opencode"]},
+                )
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                policy = load_policy(root)
+                lock_repo(root, policy)
+
+                # All 4 missing -> [fail] with actionable fix
+                res_missing = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_missing)
+                self.assertFalse(res_missing.passed)
+                for name in (
+                    "harness:gemini_cli",
+                    "harness:codex",
+                    "harness:cursor",
+                    "harness:opencode",
+                ):
+                    chk = self._by_name(res_missing, name)[0]
+                    self.assertEqual(chk.status, "fail", name)
+                    self.assertIn("adapters sync", chk.fix or "")
+
+                # Sync valid files first
+                unlock_repo(root, policy)
+                self.assertTrue(sync_adapters(root, policy).passed)
+
+                # Invalid JSON / missing 'hooks' for gemini_cli and codex
+                (root / ".gemini" / "settings.json").write_text("{bad", encoding="utf-8")
+                (root / ".codex" / "hooks.json").write_text("{}\n", encoding="utf-8")
+
+                # Cursor version checks: missing version, version: 2, version: true -> fail
+                for bad_cursor in (
+                    {"hooks": {}},
+                    {"version": 2, "hooks": {}},
+                    {"version": True, "hooks": {}},
+                ):
+                    (root / ".cursor" / "hooks.json").write_text(
+                        json.dumps(bad_cursor), encoding="utf-8"
+                    )
+                    res_bad = run_doctor(
+                        root,
+                        engine_version="0.1.0",
+                        probes=_healthy_probes(base),
+                    )
+                    self._assert_actionable(res_bad)
+                    self.assertFalse(res_bad.passed)
+                    self.assertEqual(self._by_name(res_bad, "harness:gemini_cli")[0].status, "fail")
+                    self.assertEqual(self._by_name(res_bad, "harness:codex")[0].status, "fail")
+                    cursor_chk = self._by_name(res_bad, "harness:cursor")[0]
+                    self.assertEqual(cursor_chk.status, "fail", str(bad_cursor))
+                    self.assertIn("version", cursor_chk.detail)
+
+                # Cursor version: 1 -> ok
+                (root / ".cursor" / "hooks.json").write_text(
+                    json.dumps({"version": 1, "hooks": {}}), encoding="utf-8"
+                )
+                res_cursor_ok = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self.assertEqual(self._by_name(res_cursor_ok, "harness:cursor")[0].status, "ok")
+
+                # OpenCode JS plugin missing delegation marker, then invalid UTF-8 bytes
+                opencode_fix = (
+                    "Run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock' "
+                    "to regenerate .opencode/plugins/ai-guard.js."
+                )
+                plugin_path = root / ".opencode" / "plugins" / "ai-guard.js"
+                plugin_path.write_text("export const x = 1;\n", encoding="utf-8")
+                res_oc_bad = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_oc_bad)
+                oc_bad_chk = self._by_name(res_oc_bad, "harness:opencode")[0]
+                self.assertEqual(oc_bad_chk.status, "fail")
+                self.assertEqual(oc_bad_chk.fix, opencode_fix)
+
+                plugin_path.write_bytes(b"\xff\xfe")
+                res_oc_bytes = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_oc_bytes)
+                oc_bytes_chk = self._by_name(res_oc_bytes, "harness:opencode")[0]
+                self.assertEqual(oc_bytes_chk.status, "fail")
+                self.assertEqual(oc_bytes_chk.fix, opencode_fix)
+            finally:
+                _make_tree_writable(base)
+
 
 if __name__ == "__main__":
     unittest.main()

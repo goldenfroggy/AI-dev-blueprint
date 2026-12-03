@@ -38,3 +38,26 @@ Deterministic AI-assisted development workspace guarded by `ai-guard`.
 ## GitHub branch protection
 
 Enable branch protection on `main` and mark `ai-guard / ai-guard` as a required status check.
+{%- if 'antigravity' in harnesses or 'claude' in harnesses or 'gemini_cli' in harnesses or 'codex' in harnesses or 'cursor' in harnesses or 'opencode' in harnesses %}
+
+## Harness permissions (L3)
+
+{% if 'antigravity' in harnesses -%}
+- **Antigravity:** Allow read-only and verify commands in user-level terminal policy; require approval for mutating commands (`ai-guard unlock`, `git commit`, `git push`).
+{% endif -%}
+{% if 'claude' in harnesses -%}
+- **Claude Code:** User-level `.claude/settings.local.json` and `disableAllHooks` override project hooks; keep hooks enabled and review permission allowlists.
+{% endif -%}
+{% if 'gemini_cli' in harnesses -%}
+- **Gemini CLI:** Trust this workspace folder and avoid bypassing confirmation for mutating commands (for example `--yolo`); `.gemini/settings.json` is managed by `ai-guard adapters sync`.
+{% endif -%}
+{% if 'codex' in harnesses -%}
+- **Codex CLI:** Trust this project directory, approve `.codex/hooks.json` in Codex trust prompts, and review sandbox/approval settings. Human-only commands require running directly in your terminal.
+{% endif -%}
+{% if 'cursor' in harnesses -%}
+- **Cursor:** Review user-level Auto-Run / Allowlist settings so mutating commands require confirmation.
+{% endif -%}
+{% if 'opencode' in harnesses -%}
+- **OpenCode:** Review `opencode.json` `permission` rules (user-managed, never overwritten by `ai-guard adapters sync`) and ensure `ai-guard` is on `PATH`. Human-only commands require running directly in your terminal.
+{% endif -%}
+{%- endif %}

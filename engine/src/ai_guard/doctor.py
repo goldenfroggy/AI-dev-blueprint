@@ -33,7 +33,46 @@ DoctorStatus = Literal["ok", "warn", "fail"]
 _HOOK_CONFIG_SPECS: dict[str, tuple[str, str]] = {
     "claude": (".claude/settings.json", "hooks"),
     "antigravity": (".agents/hooks.json", "ai-guard"),
+    "gemini_cli": (".gemini/settings.json", "hooks"),
+    "codex": (".codex/hooks.json", "hooks"),
+    "cursor": (".cursor/hooks.json", "hooks"),
 }
+
+_OPENCODE_PLUGIN_PATH = ".opencode/plugins/ai-guard.js"
+_OPENCODE_PLUGIN_MARKER = "ai-guard hook opencode"
+
+_HARNESS_POLICY_WARNINGS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "antigravity",
+        "antigravity-policy",
+        "user-level Antigravity terminal policy (L3) cannot be checked automatically",
+        "Verify in Antigravity settings that read-only/verify commands are allowed and mutating commands (unlock, commit, push) require approval.",
+    ),
+    (
+        "gemini_cli",
+        "gemini-cli-policy",
+        "Gemini CLI folder trust and approval mode (L3) cannot be checked automatically",
+        "Trust this workspace folder in Gemini CLI and avoid bypassing confirmation for mutating commands (for example --yolo).",
+    ),
+    (
+        "codex",
+        "codex-policy",
+        "Codex CLI project trust, hook approval, and sandbox policy (L3) cannot be checked automatically",
+        "Trust this project directory in Codex, approve .codex/hooks.json in Codex trust prompts, and review your Codex sandbox/approval policy.",
+    ),
+    (
+        "cursor",
+        "cursor-policy",
+        "user-level Cursor Auto-Run / Allowlist settings (L3) cannot be checked automatically",
+        "Review Cursor Auto-Run / Allowlist settings so mutating commands require confirmation.",
+    ),
+    (
+        "opencode",
+        "opencode-policy",
+        "OpenCode opencode.json permission settings (L3) and PATH cannot be checked automatically",
+        "Review opencode.json permission settings (L3) and ensure 'ai-guard' is on PATH for OpenCode.",
+    ),
+)
 
 _PREVIEW_LIMIT = 5
 
@@ -315,6 +354,42 @@ def _check_harnesses(repo_root: Path, policy: Policy) -> tuple[DoctorCheck, ...]
             )
             continue
 
+        if name == "opencode":
+            plugin_path = repo_root / _OPENCODE_PLUGIN_PATH
+            fix_hint = f"Run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock' to regenerate {_OPENCODE_PLUGIN_PATH}."
+            if not plugin_path.is_file():
+                checks.append(
+                    DoctorCheck(
+                        "harness:opencode",
+                        "fail",
+                        f"{_OPENCODE_PLUGIN_PATH} missing (active layers: L0, L1, L4-L6; L2 hooks inactive)",
+                        fix=fix_hint,
+                    )
+                )
+                continue
+            try:
+                content = plugin_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                content = None
+            if content is not None and _OPENCODE_PLUGIN_MARKER in content:
+                checks.append(
+                    DoctorCheck(
+                        "harness:opencode",
+                        "ok",
+                        f"{_OPENCODE_PLUGIN_PATH} present (active layers: L0-L6)",
+                    )
+                )
+            else:
+                checks.append(
+                    DoctorCheck(
+                        "harness:opencode",
+                        "fail",
+                        f"{_OPENCODE_PLUGIN_PATH} is unreadable or missing '{_OPENCODE_PLUGIN_MARKER}' delegation (L2 hooks inactive)",
+                        fix=fix_hint,
+                    )
+                )
+            continue
+
         spec = _HOOK_CONFIG_SPECS.get(name)
         if spec is None:  # pragma: no cover
             checks.append(
@@ -345,6 +420,18 @@ def _check_harnesses(repo_root: Path, policy: Policy) -> tuple[DoctorCheck, ...]
             parsed = None
 
         if isinstance(parsed, dict) and required_key in parsed:
+            if name == "cursor":
+                version = parsed.get("version")
+                if not (type(version) is int and version == 1):
+                    checks.append(
+                        DoctorCheck(
+                            f"harness:{name}",
+                            "fail",
+                            f"{rel_cfg} is missing required 'version': 1 (L2 hooks inactive)",
+                            fix=f"Run 'ai-guard unlock && ai-guard adapters sync && ai-guard lock' to regenerate {rel_cfg}.",
+                        )
+                    )
+                    continue
             checks.append(
                 DoctorCheck(
                     f"harness:{name}",
@@ -362,15 +449,9 @@ def _check_harnesses(repo_root: Path, policy: Policy) -> tuple[DoctorCheck, ...]
                 )
             )
 
-    if "antigravity" in seen:
-        checks.append(
-            DoctorCheck(
-                "antigravity-policy",
-                "warn",
-                "user-level Antigravity terminal policy (L3) cannot be checked automatically",
-                fix="Verify in Antigravity settings that read-only/verify commands are allowed and mutating commands (unlock, commit, push) require approval.",
-            )
-        )
+    for harness, check_name, detail, fix in _HARNESS_POLICY_WARNINGS:
+        if harness in seen:
+            checks.append(DoctorCheck(check_name, "warn", detail, fix=fix))
     return tuple(checks)
 
 
