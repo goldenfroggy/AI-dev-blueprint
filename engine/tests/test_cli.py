@@ -985,6 +985,124 @@ class HookCliTests(unittest.TestCase):
             self.assertEqual(bad_out["hookSpecificOutput"]["permissionDecision"], "deny")
             self.assertIn("ai-guard internal error", bad_out["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_cursor_fixtures_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = _init_hook_repo(base / "repo")
+            other = base / "other"
+            other.mkdir()
+
+            with mock.patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")):
+                # workspace_roots fallback resolves repo root even when process cwd is outside repo
+                code, out, err = _run_hook_in_dir(
+                    other,
+                    ["hook", "cursor", "pre-edit"],
+                    _load_hook_fixture("cursor", "pre-tool-pyproject.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                deny_out = json.loads(out)
+                self.assertEqual(deny_out["permission"], "deny")
+                self.assertIn("ai-guard unlock", deny_out["user_message"])
+                self.assertEqual(deny_out["user_message"], deny_out["agent_message"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "cursor", "pre-edit"],
+                    _load_hook_fixture("cursor", "pre-tool-write.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out), {})
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "cursor", "pre-edit"],
+                    _load_hook_fixture("cursor", "pre-tool-str-replace.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out), {})
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "cursor", "pre-shell"],
+                    _load_hook_fixture("cursor", "before-shell.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(json.loads(out), {})
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "cursor", "pre-shell"],
+                    _load_hook_fixture("cursor", "before-shell-no-verify.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                nv_out = json.loads(out)
+                self.assertEqual(nv_out["permission"], "deny")
+                self.assertIn("ai-guard verify", nv_out["agent_message"])
+
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "cursor", "pre-shell"],
+                    _load_hook_fixture("cursor", "before-shell-unlock.json", root),
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(err, "")
+                ask_out = json.loads(out)
+                self.assertEqual(ask_out["permission"], "ask")
+                self.assertIn("human", ask_out["user_message"].lower())
+
+            # afterFileEdit always emits {} even when # noqa is added
+            (root / "src" / "demo" / "app.py").write_text(
+                "def greet() -> str:\n    return 'ok'  # noqa\n", encoding="utf-8"
+            )
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "cursor", "post-edit"],
+                _load_hook_fixture("cursor", "after-file-edit.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads(out), {})
+
+            # Stop in execute phase emits followup_message; loop_count > 0 emits {} with loop_guard warning
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["hook", "cursor", "stop"],
+                _load_hook_fixture("cursor", "stop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            stop_out = json.loads(out)
+            self.assertIn("followup_message", stop_out)
+            self.assertIn("ai-guard verify", stop_out["followup_message"])
+
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["hook", "cursor", "stop"],
+                _load_hook_fixture("cursor", "stop-loop.json", root),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(json.loads(out), {})
+            self.assertIn("loop_guard", err)
+
+            # Malformed JSON on pre-edit and beforeShellExecution fails closed
+            for event_name in ("pre-edit", "beforeShellExecution"):
+                with self.subTest(event_name=event_name):
+                    code, out, _err = _run_hook_in_dir(
+                        root,
+                        ["hook", "cursor", event_name],
+                        b"{broken",
+                    )
+                    self.assertEqual(code, cli.EXIT_OK)
+                    bad_out = json.loads(out)
+                    self.assertEqual(bad_out["permission"], "deny")
+                    self.assertIn("ai-guard internal error", bad_out["user_message"])
+                    self.assertEqual(bad_out["user_message"], bad_out["agent_message"])
+
     def test_utf8_stdin_over_cp1252_and_hook_recording(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

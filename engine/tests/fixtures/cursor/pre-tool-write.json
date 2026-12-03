@@ -1,0 +1,17 @@
+{
+  "conversation_id": "cursor-conv-001",
+  "generation_id": "cursor-gen-001",
+  "model": "claude-4.5-sonnet",
+  "hook_event_name": "preToolUse",
+  "cursor_version": "2.4.0",
+  "workspace_roots": [
+    "D:\\work\\demo"
+  ],
+  "user_email": "dev@example.com",
+  "tool_name": "Write",
+  "tool_use_id": "call_cursor_001",
+  "tool_input": {
+    "file_path": "D:\\work\\demo\\src\\demo\\app.py",
+    "contents": "def greet() -> str:\n    return 'a'\n"
+  }
+}

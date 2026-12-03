@@ -24,6 +24,7 @@ from ai_guard.adapters.antigravity import AntigravityAdapter
 from ai_guard.adapters.base import GENERATED_MARKER, relativize_repo_path, resolve_repo_root
 from ai_guard.adapters.claude import ClaudeAdapter
 from ai_guard.adapters.codex import CodexAdapter
+from ai_guard.adapters.cursor import CursorAdapter
 from ai_guard.adapters.gemini_cli import GeminiCliAdapter
 from ai_guard.adapters.generic import GenericAdapter
 from ai_guard.core.ci import format_ci_result, run_ci
@@ -119,28 +120,30 @@ class AdapterRegistryAndBaseTests(unittest.TestCase):
     def test_registry_and_helpers(self) -> None:
         self.assertEqual(
             KNOWN_HARNESSES,
-            frozenset({"generic", "claude", "antigravity", "gemini_cli", "codex"}),
+            frozenset({"generic", "claude", "antigravity", "gemini_cli", "codex", "cursor"}),
         )
         self.assertIsInstance(get_adapter("generic"), GenericAdapter)
         self.assertIsInstance(get_adapter("claude"), ClaudeAdapter)
         self.assertIsInstance(get_adapter("antigravity"), AntigravityAdapter)
         self.assertIsInstance(get_adapter("gemini_cli"), GeminiCliAdapter)
         self.assertIsInstance(get_adapter("codex"), CodexAdapter)
+        self.assertIsInstance(get_adapter("cursor"), CursorAdapter)
         self.assertEqual(
             set(ADAPTER_REGISTRY),
-            {"generic", "claude", "antigravity", "gemini_cli", "codex"},
+            {"generic", "claude", "antigravity", "gemini_cli", "codex", "cursor"},
         )
 
         with self.assertRaises(KeyError):
             get_adapter("unknown")
 
-        owned = enabled_owned_paths(["generic", "claude", "antigravity", "gemini_cli", "codex"])
+        owned = enabled_owned_paths(["generic", "claude", "antigravity", "gemini_cli", "codex", "cursor"])
         self.assertIn("CLAUDE.md", owned)
         self.assertIn(".claude/settings.json", owned)
         self.assertIn(".agents/hooks.json", owned)
         self.assertIn("GEMINI.md", owned)
         self.assertIn(".gemini/settings.json", owned)
         self.assertIn(".codex/hooks.json", owned)
+        self.assertIn(".cursor/hooks.json", owned)
         self.assertEqual(len(owned), len(set(owned)))
 
     def test_resolve_repo_root_fallbacks(self) -> None:
@@ -1215,6 +1218,295 @@ class CodexAdapterTests(unittest.TestCase):
             self.assertFalse((root / ".codex").exists())
             self.assertFalse((root / ".agents").exists())
             self.assertEqual(check_adapter_drift(root, generic_only), ())
+
+
+class CursorAdapterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.adapter = CursorAdapter()
+        self.policy = _policy(["cursor"])
+
+    def test_generated_files_snapshot_and_determinism(self) -> None:
+        files_first = self.adapter.files(self.policy)
+        files_second = self.adapter.files(self.policy)
+        self.assertEqual(files_first, files_second)
+        self.assertEqual(tuple(files_first.keys()), self.adapter.owned_paths())
+        self.assertNotIn("AGENTS.md", files_first)
+        self.assertFalse(any(path.startswith(".cursor/rules/") for path in files_first))
+
+        hooks = json.loads(files_first[".cursor/hooks.json"])
+        self.assertEqual(
+            hooks,
+            {
+                "version": 1,
+                "hooks": {
+                    "preToolUse": [
+                        {
+                            "matcher": "Write|StrReplace|Edit|MultiEdit|Delete",
+                            "command": "ai-guard hook cursor pre-edit",
+                            "failClosed": True,
+                        }
+                    ],
+                    "beforeShellExecution": [
+                        {
+                            "command": "ai-guard hook cursor pre-shell",
+                            "failClosed": True,
+                        }
+                    ],
+                    "afterFileEdit": [
+                        {
+                            "command": "ai-guard hook cursor post-edit",
+                        }
+                    ],
+                    "stop": [
+                        {
+                            "command": "ai-guard hook cursor stop",
+                        }
+                    ],
+                },
+            },
+        )
+
+        claude_files = ClaudeAdapter().files(self.policy)
+        for skill in ("ai-kickoff", "ai-interview", "ai-review"):
+            self.assertEqual(
+                files_first[f".cursor/skills/{skill}/SKILL.md"],
+                claude_files[f".claude/skills/{skill}/SKILL.md"],
+            )
+
+    def test_parse_and_render_against_all_cursor_fixtures(self) -> None:
+        ev_write = self.adapter.parse("pre-edit", _load_fixture("cursor", "pre-tool-write.json"))
+        self.assertEqual(
+            ev_write,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+        self.assertEqual(self.adapter.render("PreEdit", Decision("neutral")), "{}")
+
+        ev_replace = self.adapter.parse("pre-edit", _load_fixture("cursor", "pre-tool-str-replace.json"))
+        self.assertEqual(
+            ev_replace,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+
+        ev_pyproj = self.adapter.parse("pre-edit", _load_fixture("cursor", "pre-tool-pyproject.json"))
+        self.assertEqual(
+            ev_pyproj,
+            Event(kind="PreEdit", repo_root=r"D:\work\demo", paths=("pyproject.toml",)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            dec_pyproj = evaluate_event(
+                Event(kind="PreEdit", repo_root=str(root), paths=ev_pyproj.paths),  # type: ignore[union-attr]
+                self.policy,
+            )
+            rendered = json.loads(self.adapter.render("PreEdit", dec_pyproj))
+            self.assertEqual(
+                rendered,
+                {
+                    "permission": "deny",
+                    "user_message": dec_pyproj.reason,
+                    "agent_message": dec_pyproj.reason,
+                },
+            )
+            self.assertIn("ai-guard unlock", rendered["agent_message"])
+
+        ev_shell = self.adapter.parse("pre-shell", _load_fixture("cursor", "before-shell.json"))
+        self.assertEqual(
+            ev_shell,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="cat pyproject.toml"),
+        )
+        self.assertEqual(
+            self.adapter.render("PreShell", evaluate_event(ev_shell, self.policy)),  # type: ignore[arg-type]
+            "{}",
+        )
+
+        ev_noverify = self.adapter.parse("pre-shell", _load_fixture("cursor", "before-shell-no-verify.json"))
+        self.assertEqual(
+            ev_noverify,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="git commit --no-verify -m x"),
+        )
+        nv_out = json.loads(self.adapter.render("PreShell", evaluate_event(ev_noverify, self.policy)))  # type: ignore[arg-type]
+        self.assertEqual(nv_out["permission"], "deny")
+        self.assertIn("ai-guard verify", nv_out["user_message"])
+        self.assertEqual(nv_out["user_message"], nv_out["agent_message"])
+
+        ev_unlock = self.adapter.parse("pre-shell", _load_fixture("cursor", "before-shell-unlock.json"))
+        self.assertEqual(
+            ev_unlock,
+            Event(kind="PreShell", repo_root=r"D:\work\demo", command="ai-guard unlock"),
+        )
+        unlock_out = json.loads(self.adapter.render("PreShell", evaluate_event(ev_unlock, self.policy)))  # type: ignore[arg-type]
+        self.assertEqual(unlock_out["permission"], "ask")
+        self.assertIn("human", unlock_out["user_message"].lower())
+        self.assertEqual(unlock_out["user_message"], unlock_out["agent_message"])
+
+        ev_post = self.adapter.parse("post-edit", _load_fixture("cursor", "after-file-edit.json"))
+        self.assertEqual(
+            ev_post,
+            Event(kind="PostEdit", repo_root=r"D:\work\demo", paths=("src/demo/app.py",)),
+        )
+        self.assertEqual(self.adapter.render("PostEdit", Decision("neutral")), "{}")
+        self.assertEqual(
+            self.adapter.render("PostEdit", Decision("deny", "found # noqa\n  fix: remove")),
+            "{}",
+        )
+
+        ev_stop = self.adapter.parse("stop", _load_fixture("cursor", "stop.json"))
+        self.assertEqual(
+            ev_stop,
+            Event(kind="Stop", repo_root=r"D:\work\demo", loop_guard=False),
+        )
+        ev_stop_loop = self.adapter.parse("stop", _load_fixture("cursor", "stop-loop.json"))
+        self.assertEqual(
+            ev_stop_loop,
+            Event(kind="Stop", repo_root=r"D:\work\demo", loop_guard=True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            save_state(root, TaskState(phase="execute", task_id="t1", tier=1))
+            stop_dec = evaluate_event(Event(kind="Stop", repo_root=str(root)), self.policy)
+            stop_out = json.loads(self.adapter.render("Stop", stop_dec))
+            self.assertEqual(stop_out, {"followup_message": stop_dec.reason})
+            self.assertIn("ai-guard verify", stop_out["followup_message"])
+
+            loop_dec = evaluate_event(
+                Event(kind="Stop", repo_root=str(root), loop_guard=True),
+                self.policy,
+                warn=lambda _: None,
+            )
+            self.assertEqual(self.adapter.render("Stop", loop_dec), "{}")
+
+    def test_workspace_roots_stop_status_loop_count_and_edge_cases(self) -> None:
+        ev_case = self.adapter.parse(
+            "pre-edit",
+            {
+                "hook_event_name": "preToolUse",
+                "workspace_roots": [r"d:\work\demo"],
+                "tool_name": "MultiEdit",
+                "tool_input": {"path": r"D:\work\demo\src\demo\app.py"},
+            },
+        )
+        self.assertEqual(
+            ev_case,
+            Event(kind="PreEdit", repo_root=r"d:\work\demo", paths=("src/demo/app.py",)),
+        )
+
+        ev_delete = self.adapter.parse(
+            "pre-edit",
+            {
+                "hook_event_name": "preToolUse",
+                "workspace_roots": ["/work/demo"],
+                "tool_name": "Delete",
+                "tool_input": {"file_path": "/work/demo/pyproject.toml"},
+            },
+        )
+        self.assertEqual(
+            ev_delete,
+            Event(kind="PreEdit", repo_root="/work/demo", paths=("pyproject.toml",)),
+        )
+
+        ev_pre_shell_tool = self.adapter.parse(
+            "pre-tool",
+            {
+                "hook_event_name": "preToolUse",
+                "workspace_roots": ["/work/demo"],
+                "tool_name": "Shell",
+                "tool_input": {"command": "git commit --no-verify -m x"},
+            },
+        )
+        self.assertEqual(
+            ev_pre_shell_tool,
+            Event(kind="PreShell", repo_root="/work/demo", command="git commit --no-verify -m x"),
+        )
+
+        ev_post_tool = self.adapter.parse(
+            "post-edit",
+            {
+                "hook_event_name": "postToolUse",
+                "workspace_roots": ["/work/demo"],
+                "tool_name": "Edit",
+                "tool_input": {"path": "/work/demo/src/app.py"},
+            },
+        )
+        self.assertEqual(
+            ev_post_tool,
+            Event(kind="PostEdit", repo_root="/work/demo", paths=("src/app.py",)),
+        )
+
+        self.assertIsNone(
+            self.adapter.parse(
+                "post-edit",
+                {
+                    "hook_event_name": "postToolUse",
+                    "workspace_roots": ["/work/demo"],
+                    "tool_name": "Shell",
+                    "tool_input": {"command": "echo ok"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "pre-edit",
+                {
+                    "hook_event_name": "preToolUse",
+                    "workspace_roots": ["/work/demo"],
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": "/work/demo/pyproject.toml"},
+                },
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "session-start",
+                {"hook_event_name": "sessionStart", "workspace_roots": ["/work/demo"]},
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "stop",
+                {"hook_event_name": "stop", "workspace_roots": ["/work/demo"], "status": "aborted", "loop_count": 0},
+            )
+        )
+        self.assertIsNone(
+            self.adapter.parse(
+                "stop",
+                {"hook_event_name": "stop", "workspace_roots": ["/work/demo"], "status": "error", "loop_count": 0},
+            )
+        )
+        self.assertEqual(
+            self.adapter.parse(
+                "stop",
+                {"hook_event_name": "stop", "workspace_roots": ["/work/demo"], "loop_count": 2},
+            ),
+            Event(kind="Stop", repo_root="/work/demo", loop_guard=True),
+        )
+        self.assertEqual(
+            self.adapter.parse(
+                "stop",
+                {"hook_event_name": "stop", "workspace_roots": ["/work/demo"], "status": "completed", "loop_count": "bad"},
+            ),
+            Event(kind="Stop", repo_root="/work/demo", loop_guard=False),
+        )
+        self.assertIsNone(self.adapter.parse("pre-edit", "not-a-dict"))  # type: ignore[arg-type]
+
+    def test_sync_and_stale_cleanup_for_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root, set_hooks=True)
+            cursor_policy = _write_blueprint_file(root, harnesses=["cursor"])
+            synced = sync_adapters(root, cursor_policy)
+            self.assertTrue(synced.passed)
+            self.assertEqual(set(synced.written), set(self.adapter.owned_paths()))
+            self.assertEqual(check_adapter_drift(root, cursor_policy), ())
+
+            generic_policy = _write_blueprint_file(root, harnesses=["generic"])
+            drift = check_adapter_drift(root, generic_policy)
+            self.assertEqual({f.path for f in drift}, set(self.adapter.owned_paths()))
+            self.assertTrue(all(f.hint == DRIFT_FIX_HINT for f in drift))
+
+            cleaned = sync_adapters(root, generic_policy)
+            self.assertTrue(cleaned.passed)
+            self.assertEqual(set(cleaned.deleted), set(self.adapter.owned_paths()))
+            self.assertFalse((root / ".cursor").exists())
 
 
 class AdapterSyncDriftAndProtectionTests(unittest.TestCase):
