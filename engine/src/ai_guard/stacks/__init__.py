@@ -16,9 +16,11 @@ class Check:
 
 
 from ai_guard.stacks.python import CHECKS as PYTHON_CHECKS
+from ai_guard.stacks.typescript import CHECKS as TYPESCRIPT_CHECKS
 
 STACK_REGISTRY: dict[str, list[Check]] = {
     "python": PYTHON_CHECKS,
+    "typescript": TYPESCRIPT_CHECKS,
 }
 KNOWN_STACKS: frozenset[str] = frozenset(STACK_REGISTRY)
 

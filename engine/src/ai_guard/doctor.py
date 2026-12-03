@@ -155,6 +155,61 @@ def _check_tools(probes: DoctorProbes) -> tuple[str | None, DoctorCheck, DoctorC
     return git_bin, git_check, uv_check
 
 
+def _check_typescript_stack(
+    repo_root: Path,
+    probes: DoctorProbes,
+    *,
+    ci: bool,
+) -> tuple[DoctorCheck, ...]:
+    which_fn = shutil.which if probes.which is None else probes.which
+    node_bin = which_fn("node")
+    node_check = (
+        DoctorCheck("node", "ok", node_bin)
+        if node_bin is not None
+        else DoctorCheck(
+            "node",
+            "fail",
+            "node not found on PATH",
+            fix="Install Node.js 20+ LTS (https://nodejs.org/) and ensure 'node' is on PATH.",
+        )
+    )
+    npm_bin = which_fn("npm")
+    npm_check = (
+        DoctorCheck("npm", "ok", npm_bin)
+        if npm_bin is not None
+        else DoctorCheck(
+            "npm",
+            "fail",
+            "npm not found on PATH",
+            fix="Install Node.js 20+ LTS (includes npm) and ensure 'npm' is on PATH.",
+        )
+    )
+    if ci:
+        return (node_check, npm_check)
+
+    if not (repo_root / "package.json").is_file():
+        modules_check = DoctorCheck(
+            "node-modules",
+            "fail",
+            "package.json missing",
+            fix="Create package.json (or re-generate the typescript stack) and run 'npm install'.",
+        )
+    elif not (repo_root / "node_modules").is_dir():
+        modules_check = DoctorCheck(
+            "node-modules",
+            "fail",
+            "node_modules/ missing",
+            fix="Run 'npm install' from the repository root to install TypeScript dependencies.",
+        )
+    else:
+        modules_check = DoctorCheck(
+            "node-modules",
+            "ok",
+            "package.json and node_modules/ present",
+        )
+    return (node_check, npm_check, modules_check)
+
+
 def _policy_fix_hint(repo_root: Path, exc: PolicyError) -> str:
     if not (repo_root / POLICY_FILENAME).exists():
         return (
@@ -536,6 +591,8 @@ def run_doctor(
 
     engine_check, policy = _check_engine(repo_root, ver)
     checks: list[DoctorCheck] = [engine_check, git_check, uv_check]
+    if policy is not None and "typescript" in policy.stacks:
+        checks.extend(_check_typescript_stack(repo_root, active_probes, ci=ci))
 
     if not ci:
         checks.append(_check_hooks_path(repo_root, active_probes))

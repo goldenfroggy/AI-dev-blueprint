@@ -261,6 +261,12 @@ class ParsePolicyTests(unittest.TestCase):
         empty_stacks = parse_policy({**_minimal_payload(), "stacks": []})
         self.assertEqual(empty_stacks.stacks, ())
 
+        ts_only = parse_policy({**_minimal_payload(), "stacks": ["typescript"]})
+        self.assertEqual(ts_only.stacks, ("typescript",))
+
+        multi = parse_policy({**_minimal_payload(), "stacks": ["python", "typescript"]})
+        self.assertEqual(multi.stacks, ("python", "typescript"))
+
         with self.assertRaises(PolicyError) as ctx:
             parse_policy({**_minimal_payload(), "stacks": ["rust"]})
         self.assertIn("rust", str(ctx.exception))

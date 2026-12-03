@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import time
 from collections.abc import Callable, Sequence
@@ -34,6 +35,13 @@ _STACK_FIX_HINTS: dict[str, str] = {
     "import-linter": "Fix the layer import violation so modules respect the contracts in .importlinter.",
     "pyright": "Fix the type errors at the reported file and line numbers.",
     "pytest": "Fix the failing implementation or test assertions so 'uv run pytest -q' passes.",
+    "biome-check": (
+        "Fix the lint/formatting violations reported above (or run 'npm exec --no -- biome check --write .'); "
+        "if dependencies are missing, run 'npm install'."
+    ),
+    "depcruise": "Fix the layer or circular dependency violation so imports respect .dependency-cruiser.cjs.",
+    "tsc": "Fix the TypeScript compiler errors at the reported file and line numbers (or run 'npm exec --no -- tsc --noEmit').",
+    "vitest": "Fix the failing implementation or test assertions so 'npm exec --no -- vitest run' passes.",
 }
 
 CommandRunner = Callable[[Sequence[str], Path], tuple[int, str]]
@@ -109,8 +117,26 @@ class StagedPipelineResult:
     stack_result: StackRunResult | None
 
 
+def _tool_missing_error(tool: str) -> ToolMissingError:
+    if tool == "uv":
+        return ToolMissingError(
+            "uv not found on PATH; install uv (https://docs.astral.sh/uv/) to run stack checks"
+        )
+    if tool == "npm":
+        return ToolMissingError(
+            "npm not found on PATH; install Node.js 20+ LTS (https://nodejs.org/) to run TypeScript stack checks"
+        )
+    return ToolMissingError(f"Required tool {tool!r} not found on PATH")
+
+
 def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
     cmd = list(argv)
+    tool = cmd[0] if cmd else "<command>"
+    if cmd:
+        resolved = shutil.which(tool)
+        if resolved is None:
+            raise _tool_missing_error(tool)
+        cmd[0] = resolved
     try:
         proc = subprocess.run(
             cmd,
@@ -123,14 +149,8 @@ def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
             check=False,
         )
     except FileNotFoundError as exc:
-        tool = cmd[0] if cmd else "<command>"
-        if tool == "uv":
-            raise ToolMissingError(
-                "uv not found on PATH; install uv (https://docs.astral.sh/uv/) to run stack checks"
-            ) from exc
-        raise ToolMissingError(f"Required tool {tool!r} not found on PATH") from exc
+        raise _tool_missing_error(tool) from exc
     except OSError as exc:
-        tool = cmd[0] if cmd else "<command>"
         raise ToolMissingError(f"Failed to execute {tool!r}: {exc}") from exc
     return proc.returncode, proc.stdout
 

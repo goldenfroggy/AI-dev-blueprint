@@ -342,6 +342,46 @@ class PatternCatalogAndScanTests(unittest.TestCase):
             )
         self.assertIn("bad-rule", str(ctx.exception))
 
+    def test_typescript_suppression_and_test_weakening_patterns(self) -> None:
+        diffs = (
+            FileDiff(
+                path="src/index.ts",
+                status="added",
+                added_lines=(
+                    AddedLine(1, "// @ts-ignore"),
+                    AddedLine(2, "// @ts-expect-error"),
+                    AddedLine(3, "// @ts-nocheck"),
+                    AddedLine(4, "// biome-ignore lint/suspicious/noExplicitAny: x"),
+                    AddedLine(5, "// biome-ignore-all lint/style: file"),
+                    AddedLine(6, 'const note = "ts-nocheck without at";'),
+                ),
+            ),
+            FileDiff(
+                path="tests/smoke.test.ts",
+                status="added",
+                added_lines=(
+                    AddedLine(1, 'it.only("focus", () => {});'),
+                    AddedLine(2, 'describe.skip("skipped", () => {});'),
+                ),
+            ),
+        )
+
+        findings = scan_file_diffs(diffs, source_dirs=DEFAULT_SOURCE_DIRS)
+        self.assertEqual(
+            [(f.path, f.line_no, f.rule) for f in findings],
+            [
+                ("src/index.ts", 1, "ts-ignore"),
+                ("src/index.ts", 2, "ts-ignore"),
+                ("src/index.ts", 3, "ts-ignore"),
+                ("src/index.ts", 4, "biome-ignore"),
+                ("src/index.ts", 5, "biome-ignore"),
+                ("tests/smoke.test.ts", 1, "js-skip-only"),
+                ("tests/smoke.test.ts", 2, "js-skip-only"),
+            ],
+        )
+        self.assertTrue(all(f.hint for f in findings))
+        self.assertIn("fix:", format_findings(findings))
+
 
 class FormatFindingsTests(unittest.TestCase):
     def test_format_matches_spec_examples(self) -> None:
