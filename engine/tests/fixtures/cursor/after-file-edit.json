@@ -1,0 +1,18 @@
+{
+  "conversation_id": "cursor-conv-001",
+  "generation_id": "cursor-gen-007",
+  "model": "claude-4.5-sonnet",
+  "hook_event_name": "afterFileEdit",
+  "cursor_version": "2.4.0",
+  "workspace_roots": [
+    "D:\\work\\demo"
+  ],
+  "user_email": "dev@example.com",
+  "file_path": "D:\\work\\demo\\src\\demo\\app.py",
+  "edits": [
+    {
+      "old_string": "return 'a'",
+      "new_string": "return 'ok'"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "conversation_id": "cursor-conv-001",
+  "generation_id": "cursor-gen-009",
+  "model": "claude-4.5-sonnet",
+  "hook_event_name": "stop",
+  "cursor_version": "2.4.0",
+  "workspace_roots": [
+    "D:\\work\\demo"
+  ],
+  "user_email": "dev@example.com",
+  "status": "completed",
+  "loop_count": 1
+}

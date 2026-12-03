@@ -270,13 +270,19 @@ class ParsePolicyTests(unittest.TestCase):
         self.assertEqual(empty_harnesses.harnesses, ())
 
         all_known = parse_policy(
-            {**_minimal_payload(), "harnesses": ["generic", "claude", "antigravity"]}
+            {
+                **_minimal_payload(),
+                "harnesses": ["generic", "claude", "antigravity", "gemini_cli", "codex", "cursor"],
+            }
         )
-        self.assertEqual(all_known.harnesses, ("generic", "claude", "antigravity"))
+        self.assertEqual(
+            all_known.harnesses,
+            ("generic", "claude", "antigravity", "gemini_cli", "codex", "cursor"),
+        )
 
         with self.assertRaises(PolicyError) as ctx:
-            parse_policy({**_minimal_payload(), "harnesses": ["cursor"]})
-        self.assertIn("cursor", str(ctx.exception))
+            parse_policy({**_minimal_payload(), "harnesses": ["unknown_harness"]})
+        self.assertIn("unknown_harness", str(ctx.exception))
 
 
 class LoadPolicyTests(unittest.TestCase):
