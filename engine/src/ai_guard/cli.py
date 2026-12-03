@@ -589,8 +589,20 @@ def _dispatch(
     return EXIT_USAGE
 
 
+def _configure_stdio() -> None:
+    """Configure stdout/stderr for UTF-8 with replacement to avoid cp1252 crashes on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ai-guard CLI."""
+    _configure_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if (
         len(raw_argv) == 3

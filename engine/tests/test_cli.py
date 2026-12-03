@@ -459,6 +459,67 @@ class CliSkeletonTests(unittest.TestCase):
         self.assertEqual(code, cli.EXIT_INTERNAL)
         self.assertIn("boom", stderr)
 
+    def test_cp1252_stdio_handles_unicode_output(self) -> None:
+        from ai_guard.core.ci import CiResult
+        from ai_guard.core.guardrails import Finding
+        from ai_guard.core.policy import Policy
+        from ai_guard.core.verify import CheckRunResult, StackRunResult
+
+        out_buf = io.BytesIO()
+        err_buf = io.BytesIO()
+        out_stream = io.TextIOWrapper(out_buf, encoding="cp1252", errors="strict")
+        err_stream = io.TextIOWrapper(err_buf, encoding="cp1252", errors="strict")
+
+        failed_check = CheckRunResult(
+            name="biome-check",
+            argv=("npm", "exec", "--no", "--", "biome", "check", "."),
+            returncode=1,
+            seconds=0.1,
+            output_tail=("\u276f src/core/index.ts:5:1",),
+        )
+        ci_result = CiResult(
+            passed=False,
+            diff_range="HEAD~1...HEAD",
+            drift_findings=(),
+            range_findings=(
+                Finding(
+                    rule="ts-ignore",
+                    message="// @ts-ignore",
+                    path="src/core/index.ts",
+                    line_no=5,
+                    hint="Remove the suppression.",
+                ),
+            ),
+            protected_notices=(),
+            stack_result=StackRunResult(
+                passed=False,
+                results=(failed_check,),
+                failed=failed_check,
+            ),
+            summary_written=False,
+        )
+        fake_policy = mock.MagicMock(spec=Policy)
+
+        with (
+            mock.patch.object(sys, "stdout", out_stream),
+            mock.patch.object(sys, "stderr", err_stream),
+            mock.patch.object(
+                cli, "check_compatibility", return_value=(Path("."), fake_policy)
+            ),
+            mock.patch("ai_guard.core.ci.run_ci", return_value=ci_result),
+        ):
+            code = cli.main(["ci", "--base", "HEAD~1"])
+            out_stream.flush()
+            err_stream.flush()
+
+        stdout_text = out_buf.getvalue().decode("utf-8")
+        stderr_text = err_buf.getvalue().decode("utf-8")
+        self.assertEqual(code, cli.EXIT_FAIL, stderr_text)
+        self.assertEqual(stderr_text, "")
+        self.assertIn("[ts-ignore]", stdout_text)
+        self.assertIn("\u276f src/core/index.ts:5:1", stdout_text)
+        self.assertIn("ci failed:", stdout_text)
+
     def test_task_cli_error_codes_and_corrupt_abort_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
