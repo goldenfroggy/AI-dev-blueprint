@@ -1,0 +1,10 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "worktree": "D:\\work\\demo",
+  "directory": "D:\\work\\demo",
+  "tool": "write",
+  "args": {
+    "filePath": "D:\\work\\demo\\pyproject.toml",
+    "content": "[project]\nname = 'demo'\n"
+  }
+}

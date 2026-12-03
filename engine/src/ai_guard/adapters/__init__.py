@@ -14,6 +14,7 @@ from ai_guard.adapters.codex import CodexAdapter
 from ai_guard.adapters.cursor import CursorAdapter
 from ai_guard.adapters.gemini_cli import GeminiCliAdapter
 from ai_guard.adapters.generic import GenericAdapter
+from ai_guard.adapters.opencode import OpenCodeAdapter
 from ai_guard.core.globs import normalize_path
 from ai_guard.core.policy import Policy
 
@@ -27,6 +28,7 @@ ADAPTER_REGISTRY: dict[str, Adapter] = {
     "gemini_cli": GeminiCliAdapter(),
     "codex": CodexAdapter(),
     "cursor": CursorAdapter(),
+    "opencode": OpenCodeAdapter(),
 }
 KNOWN_HARNESSES: frozenset[str] = frozenset(ADAPTER_REGISTRY)
 
