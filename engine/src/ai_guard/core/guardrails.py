@@ -89,7 +89,7 @@ PATTERNS: tuple[PatternRule, ...] = (
     PatternRule("type-ignore", re.compile(r"#\s*type:\s*ignore"), "lint-bypass"),
     PatternRule("pyright-ignore", re.compile(r"#\s*pyright:\s*ignore"), "lint-bypass"),
     PatternRule("eslint-disable", re.compile(r"eslint-disable"), "lint-bypass"),
-    PatternRule("ts-ignore", re.compile(r"@ts-(ignore|expect-error)"), "lint-bypass"),
+    PatternRule("ts-ignore", re.compile(r"@ts-(ignore|expect-error|nocheck)"), "lint-bypass"),
     PatternRule("biome-ignore", re.compile(r"biome-ignore"), "lint-bypass"),
     PatternRule("todo-hack", re.compile(r"\b(TODO|HACK):"), "marker"),
     PatternRule(

@@ -717,6 +717,124 @@ class DoctorTests(unittest.TestCase):
             finally:
                 _make_tree_writable(base)
 
+    def test_typescript_stack_checks_local_and_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(
+                    root,
+                    {"stacks": ["python"], "harnesses": ["generic"]},
+                )
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+
+                # Python-only omits node/npm/node-modules in both local and CI modes.
+                py_local = run_doctor(root, engine_version="0.1.0", probes=_healthy_probes(base))
+                self.assertEqual(self._by_name(py_local, "node"), [])
+                self.assertEqual(self._by_name(py_local, "npm"), [])
+                self.assertEqual(self._by_name(py_local, "node-modules"), [])
+                py_ci = run_doctor(
+                    root, ci=True, engine_version="0.1.0", probes=_healthy_probes(base)
+                )
+                self.assertEqual(self._by_name(py_ci, "node"), [])
+                self.assertEqual(self._by_name(py_ci, "npm"), [])
+                self.assertEqual(self._by_name(py_ci, "node-modules"), [])
+
+                # Missing node, npm, and package.json for typescript -> all fail with fixes.
+                unlock_repo(root, load_policy(root))
+                _write_blueprint(
+                    root,
+                    {
+                        "stacks": ["typescript"],
+                        "harnesses": ["generic"],
+                        "protected_files": ["package.json"],
+                    },
+                )
+                res_missing_all = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_missing_all)
+                self.assertFalse(res_missing_all.passed)
+                self.assertEqual(self._by_name(res_missing_all, "node")[0].status, "fail")
+                self.assertEqual(self._by_name(res_missing_all, "npm")[0].status, "fail")
+                nm_missing_pkg = self._by_name(res_missing_all, "node-modules")[0]
+                self.assertEqual(nm_missing_pkg.status, "fail")
+                self.assertIn("package.json", nm_missing_pkg.fix or "")
+
+                # package.json present, node_modules/ missing -> node-modules fails with npm install fix.
+                (root / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+                ts_probes = _healthy_probes(
+                    base,
+                    which_map={"node": "/usr/bin/node", "npm": "/usr/bin/npm"},
+                )
+                res_missing_modules = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=ts_probes,
+                )
+                self._assert_actionable(res_missing_modules)
+                self.assertFalse(res_missing_modules.passed)
+                self.assertEqual(self._by_name(res_missing_modules, "node")[0].status, "ok")
+                self.assertEqual(self._by_name(res_missing_modules, "npm")[0].status, "ok")
+                nm_missing_dir = self._by_name(res_missing_modules, "node-modules")[0]
+                self.assertEqual(nm_missing_dir.status, "fail")
+                self.assertIn("npm install", nm_missing_dir.fix or "")
+
+                # CI mode checks node/npm and skips node-modules even when node_modules/ is absent.
+                res_ci_ok = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.0",
+                    probes=ts_probes,
+                )
+                self._assert_actionable(res_ci_ok)
+                self.assertTrue(res_ci_ok.passed)
+                self.assertEqual(
+                    [c.name for c in res_ci_ok.checks],
+                    ["engine", "git", "uv", "node", "npm", "adapter-drift"],
+                )
+
+                res_ci_missing_node = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.0",
+                    probes=_healthy_probes(base, which_map={"node": None, "npm": "/usr/bin/npm"}),
+                )
+                self._assert_actionable(res_ci_missing_node)
+                self.assertFalse(res_ci_missing_node.passed)
+                self.assertEqual(self._by_name(res_ci_missing_node, "node")[0].status, "fail")
+                self.assertEqual(self._by_name(res_ci_missing_node, "npm")[0].status, "ok")
+
+                # Multi-stack with node, npm, package.json, and node_modules/ -> all ok.
+                (root / "node_modules").mkdir()
+                _write_blueprint(
+                    root,
+                    {
+                        "stacks": ["python", "typescript"],
+                        "harnesses": ["generic"],
+                        "protected_files": ["pyproject.toml", "package.json"],
+                    },
+                )
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+                res_multi_ok = run_doctor(
+                    root,
+                    engine_version="0.1.0",
+                    probes=ts_probes,
+                )
+                report = self._assert_actionable(res_multi_ok)
+                self.assertTrue(res_multi_ok.passed, report)
+                self.assertEqual(self._by_name(res_multi_ok, "node")[0].status, "ok")
+                self.assertEqual(self._by_name(res_multi_ok, "npm")[0].status, "ok")
+                self.assertEqual(self._by_name(res_multi_ok, "node-modules")[0].status, "ok")
+            finally:
+                _make_tree_writable(base)
+
 
 if __name__ == "__main__":
     unittest.main()

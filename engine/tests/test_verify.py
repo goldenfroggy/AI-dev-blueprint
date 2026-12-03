@@ -14,7 +14,9 @@ from ai_guard.core.guardrails import Finding
 from ai_guard.core.policy import Policy, load_policy
 from ai_guard.core.state import TaskState, save_state
 from ai_guard.core.verify import (
+    CheckRunResult,
     ToolMissingError,
+    format_stack_failure,
     format_verify_result,
     read_report,
     report_path,
@@ -24,6 +26,7 @@ from ai_guard.core.verify import (
 )
 from ai_guard.stacks import STACK_REGISTRY, get_stack_checks
 from ai_guard.stacks.python import CHECKS as PYTHON_CHECKS
+from ai_guard.stacks.typescript import CHECKS as TYPESCRIPT_CHECKS
 
 
 def _run_git(root: Path, *args: str) -> str:
@@ -76,6 +79,57 @@ class StackRegistryTests(unittest.TestCase):
         )
         self.assertEqual(get_stack_checks([]), ())
 
+    def test_typescript_and_multistack_order_and_fast_filter(self) -> None:
+        self.assertIn("typescript", STACK_REGISTRY)
+        ts_checks = get_stack_checks(["typescript"])
+        self.assertEqual(
+            [c.name for c in ts_checks],
+            ["biome-check", "depcruise", "tsc", "vitest"],
+        )
+        self.assertEqual(list(ts_checks), TYPESCRIPT_CHECKS)
+        self.assertEqual(
+            [c.argv for c in ts_checks],
+            [
+                ["npm", "exec", "--no", "--", "biome", "check", "."],
+                [
+                    "npm",
+                    "exec",
+                    "--no",
+                    "--",
+                    "depcruise",
+                    "src",
+                    "--config",
+                    ".dependency-cruiser.cjs",
+                ],
+                ["npm", "exec", "--no", "--", "tsc", "--noEmit"],
+                ["npm", "exec", "--no", "--", "vitest", "run"],
+            ],
+        )
+
+        ts_fast = get_stack_checks(["typescript"], fast_only=True)
+        self.assertEqual([c.name for c in ts_fast], ["biome-check", "depcruise"])
+
+        multi_checks = get_stack_checks(["python", "typescript"])
+        self.assertEqual(
+            [c.name for c in multi_checks],
+            [
+                "ruff-lint",
+                "ruff-format",
+                "import-linter",
+                "pyright",
+                "pytest",
+                "biome-check",
+                "depcruise",
+                "tsc",
+                "vitest",
+            ],
+        )
+        multi_fast = get_stack_checks(["python", "typescript"], fast_only=True)
+        self.assertEqual(
+            [c.name for c in multi_fast],
+            ["ruff-lint", "ruff-format", "import-linter", "biome-check", "depcruise"],
+        )
+
 
 class StackRunnerTests(unittest.TestCase):
     def test_stops_at_first_failure_and_keeps_last_40_lines(self) -> None:
@@ -104,6 +158,59 @@ class StackRunnerTests(unittest.TestCase):
             with self.assertRaises(ToolMissingError) as ctx:
                 run_stack_checks(Path("."), ["python"])
         self.assertIn("uv", str(ctx.exception))
+
+    def test_default_runner_resolves_npm_via_which_without_shell(self) -> None:
+        resolved_npm = r"C:\Program Files\nodejs\npm.cmd"
+        completed = mock.Mock(returncode=0, stdout="ok\n")
+        with (
+            mock.patch("shutil.which", return_value=resolved_npm) as which_mock,
+            mock.patch("subprocess.run", return_value=completed) as run_mock,
+        ):
+            res = run_stack_checks(Path("."), ["typescript"], fast_only=True)
+
+        self.assertTrue(res.passed)
+        which_mock.assert_called_with("npm")
+        self.assertEqual(run_mock.call_count, 2)
+        first_call_args, first_call_kwargs = run_mock.call_args_list[0]
+        self.assertEqual(
+            first_call_args[0],
+            [resolved_npm, "exec", "--no", "--", "biome", "check", "."],
+        )
+        self.assertNotIn("shell", first_call_kwargs)
+
+    def test_missing_npm_raises_tool_missing_error(self) -> None:
+        with (
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("subprocess.run") as run_mock,
+        ):
+            with self.assertRaises(ToolMissingError) as ctx:
+                run_stack_checks(Path("."), ["typescript"])
+        self.assertIn("npm", str(ctx.exception))
+        self.assertIn("Node.js 20+ LTS", str(ctx.exception))
+        run_mock.assert_not_called()
+
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/npm"),
+            mock.patch("subprocess.run", side_effect=FileNotFoundError("npm")),
+        ):
+            with self.assertRaises(ToolMissingError) as ctx_fnf:
+                run_stack_checks(Path("."), ["typescript"])
+        self.assertIn("npm", str(ctx_fnf.exception))
+        self.assertIn("Node.js 20+ LTS", str(ctx_fnf.exception))
+
+    def test_typescript_stack_failure_fix_hints(self) -> None:
+        for name in ("biome-check", "depcruise", "tsc", "vitest"):
+            with self.subTest(check=name):
+                entry = CheckRunResult(
+                    name=name,
+                    argv=("npm", "exec", "--no", "--", name),
+                    returncode=1,
+                    seconds=0.1,
+                    output_tail=("error detail",),
+                )
+                formatted = format_stack_failure(entry)
+                self.assertIn(f"check failed: {name} (exit 1)", formatted)
+                self.assertIn("fix:", formatted)
 
 
 class ReportTests(unittest.TestCase):
