@@ -1,0 +1,10 @@
+{
+  "hook_event_name": "tool.execute.before",
+  "cwd": "D:\\work\\demo",
+  "worktree": "D:\\work\\demo",
+  "tool": "write",
+  "args": {
+    "filePath": "D:\\work\\demo\\src\\demo\\app.py",
+    "content": "def greet() -> str:\n    return 'a'\n"
+  }
+}

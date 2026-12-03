@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "tool.execute.after",
+  "cwd": "D:\\work\\demo",
+  "worktree": "D:\\work\\demo",
+  "tool": "edit",
+  "args": {
+    "filePath": "D:\\work\\demo\\src\\demo\\app.py"
+  }
+}
