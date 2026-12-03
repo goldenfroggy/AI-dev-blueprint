@@ -26,7 +26,7 @@ stacks:
 harnesses:
   type: str
   multiselect: true
-  choices: [antigravity, claude]
+  choices: [antigravity, claude, gemini_cli, codex, cursor, opencode]
   default: [antigravity, claude]
 engine_series:
   type: str
