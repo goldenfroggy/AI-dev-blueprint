@@ -7,6 +7,8 @@ _tasks:
     when: "{{ _copier_operation == 'copy' }}"
   - command: "uv sync"
     when: "{{ _copier_operation == 'copy' and 'python' in stacks }}"
+  - command: "npm install"
+    when: "{{ _copier_operation == 'copy' and 'typescript' in stacks }}"
   - command: "ai-guard adapters sync"
     when: "{{ _copier_operation == 'copy' }}"
   - command: "ai-guard lock"
@@ -14,15 +16,20 @@ _tasks:
 
 project_name:
   type: str
-package_name:
-  type: str
-  default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
-  validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% endif %}"
 stacks:
   type: str
   multiselect: true
-  choices: [python]
+  choices: [python, typescript]
   default: [python]
+package_name:
+  type: str
+  when: "{{ 'python' in stacks }}"
+  default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
+  validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% elif 'typescript' in stacks and package_name in ['core', 'infra', 'ui'] %}package_name cannot be 'core', 'infra', or 'ui' when typescript stack is enabled{% endif %}"
+enable_playwright:
+  type: bool
+  default: false
+  when: "{{ 'typescript' in stacks }}"
 harnesses:
   type: str
   multiselect: true

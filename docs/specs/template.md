@@ -6,13 +6,13 @@ touch:
   - +template/**
 ---
 
-# Spec: Copier template and Python preset
+# Spec: Copier template and Python / TypeScript presets
 
 ## 1. Scope / Out of scope
 
-**In scope:** `copier.yml` questions and tasks; the rendered file set; outlines for `AGENTS.md`, prompts and the spec template; the Python preset; smoke files so that `verify` is green right after generation.
+**In scope:** `copier.yml` questions and tasks; the rendered file set; outlines for `AGENTS.md`, prompts and the spec template; the Python preset and TypeScript/Playwright integration (detailed in [stack-typescript.md](stack-typescript.md)); smoke files so that `verify` is green right after generation.
 
-**Out of scope:** Adapter-generated files (produced by `ai-guard adapters sync`, see adapters spec); the TypeScript and media presets (S6); the CI workflow content (ci spec).
+**Out of scope:** Adapter-generated files (produced by `ai-guard adapters sync`, see adapters spec); the media preset (S6.13); the CI workflow content (ci spec).
 
 ## 2. Data contracts
 
@@ -28,6 +28,8 @@ _tasks:
     when: "{{ _copier_operation == 'copy' }}"
   - command: "uv sync"
     when: "{{ _copier_operation == 'copy' and 'python' in stacks }}"
+  - command: "npm install"
+    when: "{{ _copier_operation == 'copy' and 'typescript' in stacks }}"
   - command: "ai-guard adapters sync"
     when: "{{ _copier_operation == 'copy' }}"
   - command: "ai-guard lock"
@@ -35,15 +37,20 @@ _tasks:
 
 project_name:
   type: str
-package_name:
-  type: str
-  default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
-  validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% endif %}"
 stacks:
   type: str
   multiselect: true
-  choices: [python]
+  choices: [python, typescript]
   default: [python]
+package_name:
+  type: str
+  when: "{{ 'python' in stacks }}"
+  default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
+  validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% elif 'typescript' in stacks and package_name in ['core', 'infra', 'ui'] %}package_name cannot be 'core', 'infra', or 'ui' when typescript stack is enabled{% endif %}"
+enable_playwright:
+  type: bool
+  default: false
+  when: "{{ 'typescript' in stacks }}"
 harnesses:
   type: str
   multiselect: true
@@ -93,7 +100,21 @@ template/
 │   ├── core/__init__.py
 │   ├── infra/__init__.py
 │   └── ui/__init__.py
-└── {% if 'python' in stacks %}tests{% endif %}/test_smoke.py
+├── {% if 'python' in stacks %}tests{% endif %}/test_smoke.py.jinja
+├── {% if 'typescript' in stacks %}package.json{% endif %}.jinja
+├── {% if 'typescript' in stacks %}tsconfig.json{% endif %}
+├── {% if 'typescript' in stacks %}biome.json{% endif %}
+├── {% if 'typescript' in stacks %}.dependency-cruiser.cjs{% endif %}
+├── {% if 'typescript' in stacks %}vitest.config.ts{% endif %}
+├── {% if 'typescript' in stacks and enable_playwright %}playwright.config.ts{% endif %}
+├── {% if 'typescript' in stacks %}src{% endif %}/
+│   ├── index.ts
+│   ├── core/index.ts
+│   ├── infra/index.ts
+│   └── ui/index.ts
+└── {% if 'typescript' in stacks %}tests{% endif %}/
+    ├── smoke.test.ts
+    └── {% if enable_playwright %}e2e{% endif %}/smoke.spec.ts
 ```
 
 Windows: Git for Windows runs `.githooks/pre-commit` through its bundled `sh`. `ai-guard` must be on PATH (the uv tool bin directory).
@@ -114,7 +135,7 @@ The guardrail pattern list is **not** repeated in `AGENTS.md`; the engine enforc
 
 | File | Role | Output |
 | :--- | :--- | :--- |
-| `00-kickoff.md` | `[Planner]` | Fill `docs/ARCHITECTURE.md`; propose `.importlinter` boundaries (the human unlocks to apply) |
+| `00-kickoff.md` | `[Planner]` | Fill `docs/ARCHITECTURE.md`; propose `.importlinter` / `.dependency-cruiser.cjs` boundaries (the human unlocks to apply) |
 | `01-interview.md` | `[Planner]` | Reverse interview, then `docs/specs/<feature>.md` with `status: DRAFT` and a complete `touch` list |
 | `02-review.md` | `[Reviewer]` | Checklist (spec conformance, test quality, scope, edge cases, evidence) and the `REVIEW.md` format |
 

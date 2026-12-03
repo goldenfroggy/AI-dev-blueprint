@@ -9,3 +9,11 @@ __pycache__/
 dist/
 *.egg-info/
 {%- endif %}
+{%- if 'typescript' in stacks %}
+node_modules/
+{%- if 'python' not in stacks %}
+dist/
+{%- endif %}
+coverage/
+*.tsbuildinfo
+{%- endif %}

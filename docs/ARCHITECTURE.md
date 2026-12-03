@@ -100,7 +100,9 @@ ai-dev-blueprint/
 │   │   │   ├── spec_gate.py        # Touch scope, spec immutability, Tier 1 budget
 │   │   │   ├── review.py           # Review bundle and verdict
 │   │   │   └── ci.py               # `ai-guard ci` orchestration
-│   │   ├── stacks/python.py
+│   │   ├── stacks/
+│   │   │   ├── python.py
+│   │   │   └── typescript.py
 │   │   └── adapters/
 │   │       ├── base.py
 │   │       ├── generic.py
@@ -121,6 +123,7 @@ ai-dev-blueprint/
 | Task workflow | Phases, spec format, scope gate, review bundle and verdict | [task-workflow.md](specs/task-workflow.md) |
 | Adapters | Canonical events, rules, hook entry, generated files, drift, doctor | [adapters.md](specs/adapters.md) |
 | Template | Copier questions, rendered files, Python preset | [template.md](specs/template.md) |
+| TypeScript stack | `npm` preset, Biome/tsc/dependency-cruiser/Vitest checks, Playwright opt-in, multi-stack layout | [stack-typescript.md](specs/stack-typescript.md) |
 | CI | `ai-guard ci`, project workflow, blueprint workflow | [ci.md](specs/ci.md) |
 
 ## 7. Enforcement layers
@@ -230,6 +233,7 @@ Limitations:
 - Codex CLI ignores `.codex/hooks.json` in untrusted projects or after hook hash drift, and `apply_patch` hook dispatch varies across Codex CLI releases (`doctor` warns with `fix:`; the floor still enforces). Because Codex `PreToolUse` `ask` support is unverified across versions, `ask` renders as `"permissionDecision": "deny"` instructing the human to run the command directly in their terminal.
 - Cursor `afterFileEdit` cannot return feedback (findings surface at `stop` and `ai-guard verify`); user-level Auto-Run / Allowlist settings remain L3.
 - OpenCode `tool.execute.before` has no interactive confirmation API, so `ask` renders as `{"action": "deny"}` instructing the human to run the command directly in their terminal; user `opencode.json` `permission` rules remain user-managed (never modified by `adapters sync`).
+- On Windows hosts where PowerShell `ExecutionPolicy` blocks `npm.ps1`, `verify.py` resolves `cmd[0]` via `shutil.which` without `shell=True` (executing `npm.cmd`) and `copier.yml` keeps `npm install` as a string `_task` (`shell=True` via `cmd.exe`, also resolving `npm.cmd`).
 
 Resolved in S4.0:
 
