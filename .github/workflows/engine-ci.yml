@@ -29,49 +29,138 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        preset: [python, typescript, multi]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install engine and copier
         shell: bash
         run: |
           uv tool install -e ./engine
           uv tool install copier
           uv tool dir --bin >> "$GITHUB_PATH"
-      - name: Copy template and run S2 smoke checks
+      - name: Copy template and run ${{ matrix.preset }} smoke checks
         shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
         run: |
-          SMOKE_DIR="${RUNNER_TEMP}/smoke"
-          copier copy --trust --defaults --vcs-ref HEAD --data project_name=smoke . "$SMOKE_DIR"
+          set -euo pipefail
+          SMOKE_DIR="${RUNNER_TEMP}/smoke-${PRESET}"
+          ANSWERS_FILE="${RUNNER_TEMP}/answers-${PRESET}.yml"
+          case "$PRESET" in
+            python)
+              printf 'project_name: smoke\nstacks:\n  - python\n' > "$ANSWERS_FILE"
+              PROTECTED_FILES="'pyproject.toml', '.importlinter', '.copier-answers.yml'"
+              EXPECTED_CHECKS=5
+              ;;
+            typescript)
+              printf 'project_name: ts-demo\nstacks:\n  - typescript\n' > "$ANSWERS_FILE"
+              PROTECTED_FILES="'package.json', 'tsconfig.json', 'biome.json', '.dependency-cruiser.cjs', 'vitest.config.ts', '.copier-answers.yml'"
+              EXPECTED_CHECKS=4
+              ;;
+            multi)
+              printf 'project_name: multi-demo\nstacks:\n  - python\n  - typescript\n' > "$ANSWERS_FILE"
+              PROTECTED_FILES="'pyproject.toml', '.importlinter', 'package.json', 'tsconfig.json', 'biome.json', '.dependency-cruiser.cjs', 'vitest.config.ts', '.copier-answers.yml'"
+              EXPECTED_CHECKS=9
+              ;;
+            *)
+              echo "Unknown preset: $PRESET" >&2
+              exit 1
+              ;;
+          esac
+
+          copier copy --trust --defaults --vcs-ref HEAD --data-file "$ANSWERS_FILE" . "$SMOKE_DIR"
           cd "$SMOKE_DIR"
+
           hooks_path="$(git config --get core.hooksPath)"
           test "$hooks_path" = ".githooks"
+
+          if [ "$PRESET" = "typescript" ]; then
+            test ! -f pyproject.toml
+            test ! -f .importlinter
+            test ! -f tests/test_smoke.py
+          fi
+
+          ai-guard doctor | tee "${RUNNER_TEMP}/doctor-${PRESET}.out"
+          ai-guard doctor --ci | tee "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+          if [ "$PRESET" = "python" ]; then
+            ! grep -F "node-modules:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+          else
+            grep -F "[ok] node:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+            grep -F "[ok] npm:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+            grep -F "[ok] node-modules:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+            grep -F "[ok] node:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+            grep -F "[ok] npm:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+          fi
+
           ai-guard verify
           test -f .verify/REPORT.md
           test -f .copier-answers.yml
-          uv run python -c "import os, stat; [(_ for _ in ()).throw(AssertionError(f'{p}: {oct(m)}')) for p in ('pyproject.toml', '.copier-answers.yml') for m in [stat.S_IMODE(os.stat(p).st_mode)] if ((m & stat.S_IWRITE) if os.name == 'nt' else (m & 0o222))]"
+
+          if [ "$PRESET" = "multi" ]; then
+            for chk in ruff-lint ruff-format import-linter pyright pytest biome-check depcruise tsc vitest; do
+              grep -F "$chk" .verify/REPORT.md
+            done
+          fi
+
+          uv run --no-project python -c "import os, stat; [(_ for _ in ()).throw(AssertionError(f'{p}: {oct(m)}')) for p in (${PROTECTED_FILES}) for m in [stat.S_IMODE(os.stat(p).st_mode)] if ((m & stat.S_IWRITE) if os.name == 'nt' else (m & 0o222))]"
+
           git config user.name "Smoke CI"
           git config user.email "smoke@example.com"
           git config commit.gpgsign false
           git add -A
           git commit -m "initial commit"
-          ai-guard ci --base 4b825dc642cb6eb9a060e54bf8d69288fbee4904
-          printf '\nx = 1  # noqa\n' >> src/smoke/__init__.py
-          git add src/smoke/__init__.py
+
+          ai-guard ci --base 4b825dc642cb6eb9a060e54bf8d69288fbee4904 | tee "${RUNNER_TEMP}/ci-clean-${PRESET}.out"
+          grep -F "ci passed:" "${RUNNER_TEMP}/ci-clean-${PRESET}.out"
+          grep -F "checks=${EXPECTED_CHECKS}" "${RUNNER_TEMP}/ci-clean-${PRESET}.out"
+
+          EXPECTED_RULES=""
+          case "$PRESET" in
+            python)
+              printf '\nx = 1  # noqa\n' >> src/smoke/__init__.py
+              git add src/smoke/__init__.py
+              EXPECTED_RULES="[noqa]"
+              ;;
+            typescript)
+              printf '\n// @ts-ignore\n// biome-ignore lint/suspicious/noExplicitAny: smoke\nexport const bad: any = 1;\n' >> src/core/index.ts
+              printf '\nit.only("blocked", () => {});\n' >> tests/smoke.test.ts
+              git add src/core/index.ts tests/smoke.test.ts
+              EXPECTED_RULES="[ts-ignore] [biome-ignore] [js-skip-only]"
+              ;;
+            multi)
+              printf '\nx = 1  # noqa\n' >> src/multi_demo/__init__.py
+              printf '\n// @ts-ignore\n// biome-ignore lint/suspicious/noExplicitAny: smoke\nexport const bad: any = 1;\n' >> src/core/index.ts
+              printf '\nit.only("blocked", () => {});\n' >> tests/smoke.test.ts
+              git add src/multi_demo/__init__.py src/core/index.ts tests/smoke.test.ts
+              EXPECTED_RULES="[noqa] [ts-ignore] [biome-ignore] [js-skip-only]"
+              ;;
+          esac
+
           set +e
-          commit_out="$(git commit -m "bad noqa" 2>&1)"
+          commit_out="$(git commit -m "bad guardrails" 2>&1)"
           commit_rc=$?
           set -e
           echo "$commit_out"
           test "$commit_rc" -ne 0
-          printf '%s\n' "$commit_out" | grep -F "[noqa]"
-          git commit --no-verify -m "bypassed noqa"
+          for rule in $EXPECTED_RULES; do
+            printf '%s\n' "$commit_out" | grep -F "$rule"
+          done
+          printf '%s\n' "$commit_out" | grep -F "fix:"
+
+          git commit --no-verify -m "bypassed guardrails"
           set +e
           ci_out="$(ai-guard ci --base HEAD~1 2>&1)"
           ci_rc=$?
           set -e
           echo "$ci_out"
           test "$ci_rc" -ne 0
-          printf '%s\n' "$ci_out" | grep -F "[noqa]"
+          for rule in $EXPECTED_RULES; do
+            printf '%s\n' "$ci_out" | grep -F "$rule"
+          done
+          printf '%s\n' "$ci_out" | grep -F "fix:"
