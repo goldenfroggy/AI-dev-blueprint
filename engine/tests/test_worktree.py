@@ -202,7 +202,7 @@ class GitWorktreeHelpersTests(unittest.TestCase):
                 by_path = {e.path: e for e in entries}
                 self.assertEqual(by_path[created].branch, "task/demo")
                 self.assertEqual(by_path[created].head, head)
-                self.assertIsNone(by_path[wt_detached].branch)
+                self.assertIsNone(by_path[wt_detached.resolve()].branch)
 
                 remove_worktree(main_root, wt_detached)
                 remove_worktree(main_root, created)
