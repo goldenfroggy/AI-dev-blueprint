@@ -118,6 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify = subparsers.add_parser("verify")
     verify.add_argument("--fast", action="store_true")
+    verify.add_argument("--runtime", action="store_true")
     verify.add_argument("--no-report", action="store_true")
 
     ci = subparsers.add_parser("ci")
@@ -475,6 +476,7 @@ def _dispatch(
                 repo_root,
                 policy,
                 fast=args.fast,
+                runtime=args.runtime,
                 no_report=args.no_report,
                 engine_version=__version__,
             )
@@ -629,6 +631,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return EXIT_USAGE
+
+    if args.command == "verify" and args.fast and args.runtime:
+        print(
+            "ai-guard verify: cannot combine --fast and --runtime",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     try:
         if args.command not in UNGATED_COMMANDS:

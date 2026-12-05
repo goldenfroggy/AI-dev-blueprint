@@ -9,11 +9,13 @@ import unittest
 from pathlib import Path
 
 from ai_guard.core.policy import (
+    DEFAULT_MEDIA_PATHS,
     DEFAULT_SOURCE_DIRS,
     DEFAULT_TIER1_MAX_LINES,
     POLICY_FILENAME,
     SUPPORTED_SCHEMAS,
     AllowRule,
+    MediaConfig,
     Policy,
     PolicyError,
     load_policy,
@@ -267,9 +269,74 @@ class ParsePolicyTests(unittest.TestCase):
         multi = parse_policy({**_minimal_payload(), "stacks": ["python", "typescript"]})
         self.assertEqual(multi.stacks, ("python", "typescript"))
 
+        media_only = parse_policy({**_minimal_payload(), "stacks": ["media"]})
+        self.assertEqual(media_only.stacks, ("media",))
+        self.assertEqual(media_only.media, MediaConfig())
+
         with self.assertRaises(PolicyError) as ctx:
             parse_policy({**_minimal_payload(), "stacks": ["rust"]})
         self.assertIn("rust", str(ctx.exception))
+
+    def test_parses_optional_media_config_and_rejects_invalid_values(self) -> None:
+        default_policy = parse_policy(_minimal_payload())
+        self.assertEqual(default_policy.media.paths, DEFAULT_MEDIA_PATHS)
+        self.assertFalse(default_policy.media.require_video)
+        self.assertFalse(default_policy.media.require_audio)
+
+        full_raw = {
+            **_minimal_payload(),
+            "stacks": ["python", "media"],
+            "media": {
+                "paths": [r".verify\media\**", r"out\*.mp4"],
+                "require_video": True,
+                "require_audio": True,
+                "min_duration": 1.5,
+                "max_duration": 60,
+                "min_width": 1280,
+                "min_height": 720,
+                "allowed_video_codecs": ["h264", "vp9"],
+                "allowed_audio_codecs": ["aac"],
+            },
+        }
+        full_policy = parse_policy(full_raw)
+        self.assertEqual(
+            full_policy.media,
+            MediaConfig(
+                paths=(".verify/media/**", "out/*.mp4"),
+                require_video=True,
+                require_audio=True,
+                min_duration=1.5,
+                max_duration=60.0,
+                min_width=1280,
+                min_height=720,
+                allowed_video_codecs=("h264", "vp9"),
+                allowed_audio_codecs=("aac",),
+            ),
+        )
+
+        bad_cases: list[tuple[object, str]] = [
+            ("not-a-dict", "media"),
+            ({"unknown_key": 1}, "unknown_key"),
+            ({"paths": []}, "media.paths"),
+            ({"paths": [""]}, "media.paths"),
+            ({"require_video": "yes"}, "media.require_video"),
+            ({"require_audio": 1}, "media.require_audio"),
+            ({"min_duration": True}, "media.min_duration"),
+            ({"min_duration": 0}, "media.min_duration"),
+            ({"max_duration": -1.5}, "media.max_duration"),
+            ({"min_duration": float("inf")}, "media.min_duration"),
+            ({"min_duration": 10, "max_duration": 5}, "media.min_duration"),
+            ({"min_width": True}, "media.min_width"),
+            ({"min_width": 0}, "media.min_width"),
+            ({"min_height": -2}, "media.min_height"),
+            ({"allowed_video_codecs": "h264"}, "media.allowed_video_codecs"),
+            ({"allowed_audio_codecs": [""]}, "media.allowed_audio_codecs"),
+        ]
+        for bad_media, expected_field in bad_cases:
+            with self.subTest(media=bad_media):
+                with self.assertRaises(PolicyError) as ctx:
+                    parse_policy({**_minimal_payload(), "media": bad_media})
+                self.assertIn(expected_field, str(ctx.exception))
 
     def test_validates_harnesses_against_registry(self) -> None:
         empty_harnesses = parse_policy({**_minimal_payload(), "harnesses": []})

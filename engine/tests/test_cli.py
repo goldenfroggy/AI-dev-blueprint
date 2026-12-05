@@ -233,6 +233,53 @@ class CliSkeletonTests(unittest.TestCase):
             self.assertEqual(code, cli.EXIT_CONFIG)
             self.assertIn("uv", stderr)
 
+    def test_verify_runtime_cli_flags_and_media_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            subprocess.run(
+                ["git", "config", "core.hooksPath", ".githooks"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            _write_blueprint(root, {"protected_files": [], "stacks": ["media"]})
+
+            code, _stdout, stderr = _run_in_dir(root, ["verify", "--fast", "--runtime"])
+            self.assertEqual(code, cli.EXIT_USAGE)
+            self.assertIn("ai-guard verify: cannot combine --fast and --runtime", stderr)
+
+            media_dir = root / ".verify" / "media"
+            media_dir.mkdir(parents=True)
+            (media_dir / "render.mp4").write_bytes(b"mp4")
+
+            probe_json = (_FIXTURES_DIR / "media" / "valid_video_audio.json").read_text(
+                encoding="utf-8"
+            )
+
+            def fake_media_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                cmd = list(argv)  # type: ignore[arg-type]
+                if cmd[0] == "ffprobe":
+                    return 0, probe_json
+                if cmd[0] == "ffmpeg":
+                    return 0, ""
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch("ai_guard.core.verify._default_runner", side_effect=fake_media_runner):
+                code, stdout, stderr = _run_in_dir(root, ["verify", "--runtime"])
+            self.assertEqual(code, cli.EXIT_OK, stderr)
+            self.assertIn("verify passed: 2 check(s) (REPORT.md written)", stdout)
+            report_text = (root / ".verify" / "REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("## Media evidence", report_text)
+            self.assertIn(".verify/media/render.mp4", report_text)
+
+            with mock.patch("shutil.which", return_value=None):
+                code, _stdout, stderr = _run_in_dir(root, ["verify", "--runtime"])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("ffprobe", stderr)
+            self.assertFalse((root / ".verify" / "REPORT.md").exists())
+
     def test_compatibility_gate_failure_returns_three_with_install_hint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
