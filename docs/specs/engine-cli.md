@@ -39,10 +39,10 @@ touch:
 | `ai-guard status` | Any | Lock state and task state | guardrails-lock |
 | `ai-guard verify [--fast] [--runtime] [--no-report]` | Any | Run checks, write `REPORT.md` (`--runtime` runs runtime media checks; mutually exclusive with `--fast`) | verify-attestation, stack-media |
 | `ai-guard ci --base REF` | CI | Full floor run | ci |
-| `ai-guard task start SPEC \| --micro [--executor VENDOR/MODEL]` | Human only | Enter the execute phase | task-workflow |
+| `ai-guard task start SPEC \| --micro [--executor VENDOR/MODEL] [--worktree]` | Human only | Enter the execute phase (optionally in an isolated sibling worktree) | task-workflow, task-worktree |
 | `ai-guard task review` | Any | Write the review bundle, enter the review phase | task-workflow |
 | `ai-guard task resume` | Any | Review → execute | task-workflow |
-| `ai-guard task done [--abort]` | Human only | Return to idle, clean `.verify/` | task-workflow |
+| `ai-guard task done [--abort] [--worktree TARGET]` | Human only | Return to idle, clean `.verify/` (and safely remove managed worktree) | task-workflow, task-worktree |
 | `ai-guard task status` | Any | Print task state | task-workflow |
 | `ai-guard hook HARNESS EVENT` | Harness | Hook entry point | adapters |
 | `ai-guard adapters sync [--check]` | Human | Generate or check adapter files | adapters |

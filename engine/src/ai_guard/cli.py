@@ -130,10 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
     task_start.add_argument("spec", nargs="?")
     task_start.add_argument("--micro", action="store_true")
     task_start.add_argument("--executor", metavar="VENDOR/MODEL")
+    task_start.add_argument("--worktree", action="store_true")
     task_sub.add_parser("review")
     task_sub.add_parser("resume")
     task_done = task_sub.add_parser("done")
     task_done.add_argument("--abort", action="store_true")
+    task_done.add_argument("--worktree", metavar="TARGET")
     task_sub.add_parser("status")
 
     hook = subparsers.add_parser("hook")
@@ -536,6 +538,7 @@ def _dispatch(
                     spec_path=args.spec,
                     micro=args.micro,
                     executor=args.executor,
+                    worktree=args.worktree,
                     cwd=Path.cwd(),
                 )
             elif args.task_command == "review":
@@ -543,7 +546,13 @@ def _dispatch(
             elif args.task_command == "resume":
                 task_res = task_resume(repo_root)
             elif args.task_command == "done":
-                task_res = task_done(repo_root, abort=args.abort)
+                task_res = task_done(
+                    repo_root,
+                    abort=args.abort,
+                    worktree_target=args.worktree,
+                    policy=policy,
+                    cwd=Path.cwd(),
+                )
             elif args.task_command == "status":
                 task_res = task_status(repo_root)
             else:  # pragma: no cover

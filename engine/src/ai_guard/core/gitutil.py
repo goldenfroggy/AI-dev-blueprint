@@ -311,3 +311,117 @@ def git_diff_from_base(repo_root: Path, base: str) -> str:
         ["diff", "--no-color", "--no-ext-diff", "--no-renames", base],
         cwd=repo_root,
     ).stdout
+
+
+@dataclass(frozen=True, slots=True)
+class WorktreeInfo:
+    """Parsed entry from `git worktree list --porcelain`."""
+
+    path: Path
+    head: str | None
+    branch: str | None
+    bare: bool = False
+
+
+def get_git_common_dir(repo_root: Path) -> Path:
+    """Return the resolved git common directory for repo_root."""
+    result = run_git(["rev-parse", "--git-common-dir"], cwd=repo_root)
+    raw = result.stdout.strip()
+    if not raw:
+        raise GitError("Unable to determine git common directory")
+    common_dir = Path(raw)
+    if not common_dir.is_absolute():
+        common_dir = repo_root / common_dir
+    return common_dir.resolve()
+
+
+def is_linked_worktree(repo_root: Path) -> bool:
+    """Return True if repo_root is a linked git worktree rather than the main checkout."""
+    return get_git_dir(repo_root) != get_git_common_dir(repo_root)
+
+
+def list_worktrees(repo_root: Path) -> tuple[WorktreeInfo, ...]:
+    """Return parsed WorktreeInfo entries from `git worktree list --porcelain`."""
+    result = run_git(["worktree", "list", "--porcelain"], cwd=repo_root)
+    entries: list[WorktreeInfo] = []
+    cur_path: Path | None = None
+    cur_head: str | None = None
+    cur_branch: str | None = None
+    cur_bare = False
+
+    def _flush() -> None:
+        nonlocal cur_path, cur_head, cur_branch, cur_bare
+        if cur_path is not None:
+            entries.append(
+                WorktreeInfo(
+                    path=cur_path,
+                    head=cur_head,
+                    branch=cur_branch,
+                    bare=cur_bare,
+                )
+            )
+        cur_path = None
+        cur_head = None
+        cur_branch = None
+        cur_bare = False
+
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            _flush()
+            continue
+        if line.startswith("worktree "):
+            _flush()
+            cur_path = Path(line[len("worktree ") :]).resolve()
+        elif line.startswith("HEAD "):
+            cur_head = line[len("HEAD ") :].strip() or None
+        elif line.startswith("branch "):
+            ref = line[len("branch ") :].strip()
+            if ref.startswith("refs/heads/"):
+                cur_branch = ref[len("refs/heads/") :]
+            else:
+                cur_branch = ref or None
+        elif line == "bare":
+            cur_bare = True
+        elif line == "detached":
+            cur_branch = None
+
+    _flush()
+    return tuple(entries)
+
+
+def get_main_repo_root(repo_root: Path) -> Path:
+    """Return the main checkout root for repo_root."""
+    worktrees = list_worktrees(repo_root)
+    if not worktrees:
+        raise GitError("Unable to determine main repository root")
+    return worktrees[0].path
+
+
+def branch_exists(repo_root: Path, branch: str) -> bool:
+    """Return True if local branch `refs/heads/<branch>` exists."""
+    return ref_exists(repo_root, f"refs/heads/{branch}")
+
+
+def add_worktree(
+    repo_root: Path,
+    worktree_path: Path,
+    branch: str,
+    base_sha: str,
+) -> Path:
+    """Create a linked worktree at worktree_path on a new branch from base_sha."""
+    worktree_path.parent.mkdir(parents=True, exist_ok=True)
+    run_git(
+        ["worktree", "add", "-b", branch, str(worktree_path), base_sha],
+        cwd=repo_root,
+    )
+    return worktree_path.resolve()
+
+
+def remove_worktree(main_repo_root: Path, worktree_path: Path) -> None:
+    """Remove a linked worktree safely without --force."""
+    run_git(["worktree", "remove", str(worktree_path)], cwd=main_repo_root)
+
+
+def delete_branch(repo_root: Path, branch: str) -> None:
+    """Delete a local branch safely using `git branch -d` (never -D)."""
+    run_git(["branch", "-d", branch], cwd=repo_root)

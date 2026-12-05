@@ -61,22 +61,23 @@ Path: `$(git rev-parse --git-dir)/ai-guard/state.json`. This is per worktree, so
   "base": "<HEAD sha at task start>",
   "executor": "anthropic/claude-x",
   "unlocked": false,
-  "started": "2026-11-28T16:00:00+07:00"
+  "started": "2026-11-28T16:00:00+07:00",
+  "worktree": false,
+  "worktree_branch": null
 }
 ```
 
-`phase` ∈ `idle | execute | review`. `tier`, `spec`, `spec_sha256`, `executor` may be `null`.
+`phase` ∈ `idle | execute | review`. `tier`, `spec`, `spec_sha256`, `executor`, `worktree_branch` may be `null`. `worktree` defaults to `false` (optional for backward compatibility; `true` only for `task start --worktree`; see [task-worktree.md](task-worktree.md)).
 
 ### 2.4 Commands
 
 | Command | Preconditions | Effect |
 | :--- | :--- | :--- |
-| `task start SPEC [--executor V/M]` (human only) | Valid `HEAD` commit exists; phase idle; spec front-matter valid; `status: APPROVED`; `tier: 2`; no changes versus `HEAD` (ignoring `.verify/**`, including untracked non-ignored files) | `lock`; write state (`spec_sha256` = SHA-256 of the spec file bytes) |
-| `task start --micro [--executor V/M]` (human only) | Valid `HEAD` commit exists; phase idle; no changes versus `HEAD` (ignoring `.verify/**`, including untracked non-ignored files) | `lock`; write state with `tier: 1` |
+| `task start SPEC \| --micro [--executor V/M] [--worktree]` (human only) | Valid `HEAD` commit exists; phase idle (or main checkout when `--worktree`); valid `APPROVED` `tier: 2` spec (when `SPEC`); no changes versus `HEAD` (ignoring `.verify/**`, including untracked non-ignored files) | `lock`; write state (`spec_sha256` = SHA-256 of the spec file bytes, `tier: 1` for `--micro`). With `--worktree`, creates sibling worktree + `task/<task_id>` branch and isolates state/lock inside it (see [task-worktree.md](task-worktree.md)) |
 | `task review` | Phase execute or review; Tier 2; `REPORT.md` fingerprint = current | Write `.verify/REVIEW_BUNDLE.md`; delete a stale `REVIEW.md`; phase → review |
 | `task resume` | Phase review | Phase → execute |
-| `task done` (human only) | `HEAD` ≠ `base` and no changes versus `HEAD` (ignoring `.verify/**`, including untracked non-ignored files) | Delete `.verify/*`; phase → idle; the lock stays |
-| `task done --abort` (human only) | Any phase (including corrupt `state.json`) | Reset `state.json` to idle (preserving lock state if readable, else `unlocked: false`); code is not reverted |
+| `task done [--worktree TARGET]` (human only) | `HEAD` ≠ `base` and no changes versus `HEAD` (ignoring `.verify/**`, including untracked non-ignored files) | Delete `.verify/*`; phase → idle; the lock stays (for managed worktrees, unlocks and removes worktree while keeping `task/<task_id>` branch) |
+| `task done --abort [--worktree TARGET]` (human only) | Any phase (including corrupt `state.json`) | Reset `state.json` to idle (preserving lock state if readable, else `unlocked: false`); code is not reverted; managed worktree removed only when clean and `HEAD == base` |
 | `task status` | — | Print the state |
 
 ### 2.5 `spec_gate` (runs inside `verify` for Tier 2)
