@@ -37,7 +37,7 @@ touch:
 | `ai-guard lock` | Any | Apply read-only to protected files | guardrails-lock |
 | `ai-guard unlock` | Human only | Remove read-only | guardrails-lock |
 | `ai-guard status` | Any | Lock state and task state | guardrails-lock |
-| `ai-guard verify [--fast] [--no-report]` | Any | Run checks, write `REPORT.md` | verify-attestation |
+| `ai-guard verify [--fast] [--runtime] [--no-report]` | Any | Run checks, write `REPORT.md` (`--runtime` runs runtime media checks; mutually exclusive with `--fast`) | verify-attestation, stack-media |
 | `ai-guard ci --base REF` | CI | Full floor run | ci |
 | `ai-guard task start SPEC \| --micro [--executor VENDOR/MODEL]` | Human only | Enter the execute phase | task-workflow |
 | `ai-guard task review` | Any | Write the review bundle, enter the review phase | task-workflow |
@@ -94,6 +94,7 @@ The v2 `clean-plan` command is folded into `task done`.
 | `guardrail_allow` | No | list[object] | See guardrails-lock §2.4 |
 | `deny_extra` | No | list[regex] | Extra `PreShell` deny patterns; projects can add, never remove |
 | `tier1_max_lines` | No | int | Default 30 |
+| `media` | No | object | Optional media verification config (`paths` default `[".verify/media/**"]`, stream/duration/codec constraints); see [stack-media.md](stack-media.md) |
 
 Unknown keys → exit 3 naming the key (catches typos). Missing required keys → exit 3.
 

@@ -6,13 +6,13 @@ touch:
   - +template/**
 ---
 
-# Spec: Copier template and Python / TypeScript presets
+# Spec: Copier template and Python / TypeScript / Media presets
 
 ## 1. Scope / Out of scope
 
-**In scope:** `copier.yml` questions and tasks; the rendered file set; outlines for `AGENTS.md`, prompts and the spec template; the Python preset and TypeScript/Playwright integration (detailed in [stack-typescript.md](stack-typescript.md)); smoke files so that `verify` is green right after generation.
+**In scope:** `copier.yml` questions and tasks; the rendered file set; outlines for `AGENTS.md`, prompts and the spec template; the Python preset, TypeScript/Playwright integration (detailed in [stack-typescript.md](stack-typescript.md)), and the Media preset (detailed in [stack-media.md](stack-media.md)); smoke files so that `verify` is green right after generation.
 
-**Out of scope:** Adapter-generated files (produced by `ai-guard adapters sync`, see adapters spec); the media preset (S6.13); the CI workflow content (ci spec).
+**Out of scope:** Adapter-generated files (produced by `ai-guard adapters sync`, see adapters spec); the CI workflow content (ci spec).
 
 ## 2. Data contracts
 
@@ -40,7 +40,7 @@ project_name:
 stacks:
   type: str
   multiselect: true
-  choices: [python, typescript]
+  choices: [python, typescript, media]
   default: [python]
 package_name:
   type: str
@@ -118,6 +118,8 @@ template/
 ```
 
 Windows: Git for Windows runs `.githooks/pre-commit` through its bundled `sh`. `ai-guard` must be on PATH (the uv tool bin directory).
+
+- When `'media' in stacks`, `.blueprint.json` emits `"media": {"paths": [".verify/media/**"]}` and `README.md` documents FFmpeg and `ai-guard verify --runtime`, with no additional stack source files rendered.
 
 ### 2.3 `AGENTS.md` outline (< 120 lines, English)
 

@@ -20,5 +20,8 @@
   "protected_files": {{ protected | tojson }},
   "guardrail_allow": [],
   "deny_extra": [],
-  "tier1_max_lines": 30
+  "tier1_max_lines": 30{% if 'media' in stacks %},
+  "media": {
+    "paths": [".verify/media/**"]
+  }{% endif %}
 }

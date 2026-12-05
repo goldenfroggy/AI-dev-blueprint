@@ -41,6 +41,15 @@ Deterministic AI-assisted development workspace guarded by `ai-guard`.
    npm run test:e2e
    ```
 {%- endif %}
+{%- if 'media' in stacks %}
+{%- set step = step + 1 %}
+
+{{ step }}. Runtime media verification (requires [FFmpeg](https://ffmpeg.org/download.html) with `ffprobe` and `ffmpeg` on `PATH`; place rendered outputs under `.verify/media/`):
+
+   ```sh
+   ai-guard verify --runtime
+   ```
+{%- endif %}
 
 ## Daily workflow
 
