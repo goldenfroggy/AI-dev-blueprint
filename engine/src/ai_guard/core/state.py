@@ -22,6 +22,7 @@ _OPTIONAL_STR_FIELDS: tuple[str, ...] = (
     "base",
     "executor",
     "started",
+    "worktree_branch",
 )
 
 
@@ -43,6 +44,8 @@ class TaskState:
     executor: str | None = None
     unlocked: bool = False
     started: str | None = None
+    worktree: bool = False
+    worktree_branch: str | None = None
 
 
 def _is_strict_int(value: object) -> bool:
@@ -72,6 +75,10 @@ def _parse_state(data: object, *, source: Path) -> TaskState:
     if not isinstance(unlocked, bool):
         raise StateError(f"{source}: 'unlocked' must be a boolean{_CORRUPT_HINT}")
 
+    worktree = data.get("worktree", False)
+    if not isinstance(worktree, bool):
+        raise StateError(f"{source}: 'worktree' must be a boolean{_CORRUPT_HINT}")
+
     tier = data.get("tier")
     if tier is not None and not _is_strict_int(tier):
         raise StateError(f"{source}: 'tier' must be an integer or null{_CORRUPT_HINT}")
@@ -94,6 +101,8 @@ def _parse_state(data: object, *, source: Path) -> TaskState:
         executor=str_values["executor"],
         unlocked=unlocked,
         started=str_values["started"],
+        worktree=worktree,
+        worktree_branch=str_values["worktree_branch"],
     )
 
 

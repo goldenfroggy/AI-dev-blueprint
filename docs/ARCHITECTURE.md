@@ -121,7 +121,7 @@ ai-dev-blueprint/
 | CLI, policy, versioning | Command surface, `.blueprint.json`, compatibility gate, distribution | [engine-cli.md](specs/engine-cli.md) |
 | Guardrails and lock | Added-line scanner, protected files, hooksPath, OS lock | [guardrails-lock.md](specs/guardrails-lock.md) |
 | Verify and attestation | Fingerprint, stack checks, REPORT.md, pre-commit pipeline | [verify-attestation.md](specs/verify-attestation.md) |
-| Task workflow | Phases, spec format, scope gate, review bundle and verdict | [task-workflow.md](specs/task-workflow.md) |
+| Task workflow | Phases, spec format, scope gate, review bundle and verdict, isolated `--worktree` execution | [task-workflow.md](specs/task-workflow.md), [task-worktree.md](specs/task-worktree.md) |
 | Adapters | Canonical events, rules, hook entry, generated files, drift, doctor | [adapters.md](specs/adapters.md) |
 | Template | Copier questions, rendered files, Python / TypeScript / Media presets | [template.md](specs/template.md) |
 | TypeScript stack | `npm` preset, Biome/tsc/dependency-cruiser/Vitest checks, Playwright opt-in, multi-stack layout | [stack-typescript.md](specs/stack-typescript.md) |
@@ -185,8 +185,8 @@ stateDiagram-v2
 ```
 
 - **Idle** is the human mode. Agents may edit, except protected files. Pre-commit runs guardrails and fast checks only; partial commits are allowed. CI runs everything.
-- **Tier 1 (micro)**: `task start --micro`, at most `tier1_max_lines` changed lines, verify green, human reviews the diff, commit.
-- **Tier 2 (spec)**: Interview → Spec `APPROVED` → `task start <spec>` → Executor (TDD + verify) → `task review` → Reviewer in fresh context writes `REVIEW.md` → human commits → `task done`.
+- **Tier 1 (micro)**: `task start --micro [--worktree]`, at most `tier1_max_lines` changed lines, verify green, human reviews the diff, commit.
+- **Tier 2 (spec)**: Interview → Spec `APPROVED` → `task start <spec> [--worktree]` → Executor (TDD + verify) → `task review` → Reviewer in fresh context writes `REVIEW.md` → human commits → `task done [--worktree TARGET]`. Parallel tasks run safely in sibling `<parent>/<repo>-worktrees/<task_id>` worktrees (`task/<task_id>` branch, isolated `state.json` and OS lock).
 
 ## 11. Versioning and distribution
 

@@ -19,11 +19,11 @@ Project rules for AI-assisted development, enforced by `ai-guard`.
 
 | Command | Caller | Effect |
 | :--- | :--- | :--- |
-| `ai-guard task start <spec>` / `--micro` | Human only | Lock protected files, enter `execute` |
+| `ai-guard task start <spec> \| --micro [--worktree]` | Human only | Lock protected files, enter `execute` (optionally in sibling worktree) |
 | `ai-guard verify` | Executor / Human | Run guardrails, scope gate, stack checks, write `.verify/REPORT.md` |
 | `ai-guard task review` | Executor / Human | Build `.verify/REVIEW_BUNDLE.md`, enter `review` |
 | `ai-guard task resume` | Executor / Human | Return from `review` to `execute` |
-| `ai-guard task done [--abort]` | Human only | Clean `.verify/` and return to `idle` |
+| `ai-guard task done [--abort] [--worktree <id\|path>]` | Human only | Clean `.verify/` and return to `idle` (cleanup managed worktree) |
 | `ai-guard unlock` / `ai-guard lock` | Human only (`unlock`) | Toggle OS lock on protected files |
 | `git commit` / `git push` | Human only | Commit and push verified changes |
 

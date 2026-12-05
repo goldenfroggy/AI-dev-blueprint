@@ -106,7 +106,9 @@ class CliSkeletonTests(unittest.TestCase):
             ["ci"],
             ["task"],
             ["task", "start"],
+            ["task", "start", "--worktree"],
             ["task", "start", "a.md", "--micro"],
+            ["task", "start", "a.md", "--micro", "--worktree"],
             ["adapters"],
             ["hook", "claude"],
         ]
@@ -642,6 +644,20 @@ class CliSkeletonTests(unittest.TestCase):
             code, out, _err = _run_in_dir(root, ["task", "done", "--abort"])
             self.assertEqual(code, cli.EXIT_OK)
             self.assertIn("idle", out)
+
+            parser = cli.build_parser()
+            parsed_before = parser.parse_args(["task", "start", "--worktree", "docs/specs/draft.md"])
+            self.assertTrue(parsed_before.worktree)
+            self.assertEqual(parsed_before.spec, "docs/specs/draft.md")
+            parsed_after = parser.parse_args(["task", "start", "docs/specs/draft.md", "--worktree"])
+            self.assertTrue(parsed_after.worktree)
+            self.assertEqual(parsed_after.spec, "docs/specs/draft.md")
+            parsed_micro = parser.parse_args(["task", "start", "--micro", "--worktree"])
+            self.assertTrue(parsed_micro.worktree)
+            self.assertTrue(parsed_micro.micro)
+            parsed_done = parser.parse_args(["task", "done", "--abort", "--worktree", "t1"])
+            self.assertTrue(parsed_done.abort)
+            self.assertEqual(parsed_done.worktree, "t1")
 
 
 def _init_hook_repo(root: Path, *, blueprint_overrides: dict[str, object] | None = None) -> Path:

@@ -280,7 +280,24 @@ class TaskLifecycleTests(unittest.TestCase):
                 st = task_status(root)
                 self.assertTrue(st.passed)
                 self.assertIn("phase: execute", st.message)
+                self.assertNotIn("worktree: managed", st.message)
                 self.assertTrue(any("not a descendant" in w for w in st.warnings))
+
+                save_state(
+                    root,
+                    TaskState(
+                        phase="execute",
+                        task_id=micro.state.task_id,
+                        tier=1,
+                        base=c1,
+                        unlocked=True,
+                        worktree=True,
+                        worktree_branch="task/demo",
+                    ),
+                )
+                st_wt = task_status(root)
+                self.assertIn("worktree: managed", st_wt.message)
+                self.assertIn("branch: task/demo", st_wt.message)
 
                 # task done --abort preserves unlocked=True and does not revert code
                 (root / "src" / "a.py").write_text("x = 99\n", encoding="utf-8")
