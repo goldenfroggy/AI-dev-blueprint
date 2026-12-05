@@ -19,7 +19,7 @@ project_name:
 stacks:
   type: str
   multiselect: true
-  choices: [python, typescript]
+  choices: [python, typescript, media]
   default: [python]
 package_name:
   type: str

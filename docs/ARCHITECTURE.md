@@ -102,7 +102,8 @@ ai-dev-blueprint/
 │   │   │   └── ci.py               # `ai-guard ci` orchestration
 │   │   ├── stacks/
 │   │   │   ├── python.py
-│   │   │   └── typescript.py
+│   │   │   ├── typescript.py
+│   │   │   └── media.py
 │   │   └── adapters/
 │   │       ├── base.py
 │   │       ├── generic.py
@@ -122,8 +123,9 @@ ai-dev-blueprint/
 | Verify and attestation | Fingerprint, stack checks, REPORT.md, pre-commit pipeline | [verify-attestation.md](specs/verify-attestation.md) |
 | Task workflow | Phases, spec format, scope gate, review bundle and verdict | [task-workflow.md](specs/task-workflow.md) |
 | Adapters | Canonical events, rules, hook entry, generated files, drift, doctor | [adapters.md](specs/adapters.md) |
-| Template | Copier questions, rendered files, Python preset | [template.md](specs/template.md) |
+| Template | Copier questions, rendered files, Python / TypeScript / Media presets | [template.md](specs/template.md) |
 | TypeScript stack | `npm` preset, Biome/tsc/dependency-cruiser/Vitest checks, Playwright opt-in, multi-stack layout | [stack-typescript.md](specs/stack-typescript.md) |
+| Media stack | `verify --runtime` (`ffprobe` metadata/constraints + `ffmpeg` null decode), `## Media evidence` in `REPORT.md`, local `doctor` FFmpeg checks | [stack-media.md](specs/stack-media.md) |
 | CI | `ai-guard ci`, project workflow, blueprint workflow | [ci.md](specs/ci.md) |
 
 ## 7. Enforcement layers
@@ -134,7 +136,7 @@ ai-dev-blueprint/
 | L1 | OS read-only lock | No | Speed bump against direct edits |
 | L2 | Harness hooks through adapters | Yes | Real-time block and feedback |
 | L3 | Harness permission settings (user-level, for example the Antigravity terminal policy) | Yes | Extra approval prompts; documented only |
-| L4 | `ai-guard verify`: checks + scope gate + REPORT | No | Agent self-check and attestation |
+| L4 | `ai-guard verify`: checks + scope gate + REPORT (plus opt-in `--runtime` media checks) | No | Agent self-check and attestation |
 | L5 | Pre-commit `ai-guard check --staged` | No | **Floor**: re-runs guardrails and fast checks |
 | L6 | CI `ai-guard ci` | No | **Floor**: full re-run, server-side |
 
@@ -167,6 +169,7 @@ Detail: [adapters.md](specs/adapters.md) and [task-workflow.md](specs/task-workf
 | `docs/specs/<feature>.md` | Yes | Active spec during execute | `[Planner]`; human approves |
 | `<git-dir>/ai-guard/state.json` | No (inside `.git`) | n/a | `ai-guard task *`, `lock`, `unlock` |
 | `.verify/REPORT.md`, `REVIEW_BUNDLE.md`, `REVIEW.md` | No (gitignored) | n/a | `verify`, `task review`, `[Reviewer]` |
+| `.verify/media/**` | No (gitignored) | n/a | Project media render pipeline (verified by `verify --runtime`) |
 
 ## 10. Workflow
 

@@ -22,7 +22,7 @@ touch:
 
 ## 1. Scope / Out of scope
 
-**In scope:** Tree fingerprint; `verify` pipeline; stack registry and the Python stack; `--fast` and `--no-report`; `REPORT.md` format; full `check --staged` pipeline in idle and task modes.
+**In scope:** Tree fingerprint; `verify` pipeline; stack registry and the Python stack; `--fast`, `--runtime`, and `--no-report`; `REPORT.md` format; full `check --staged` pipeline in idle and task modes.
 
 **Out of scope:** Scope gate, Tier 1 budget, review verdict internals (task-workflow); CI orchestration (ci); guardrail scanning internals (guardrails-lock).
 
@@ -45,7 +45,7 @@ fingerprint = sha256( HEAD_sha + "\n" + concat(sorted(p) -> p + "\0" + blob(p) +
 
 ### 2.2 Stack registry
 
-`engine/src/ai_guard/stacks/<name>.py` exports `CHECKS: list[Check]`, with `Check(name: str, argv: list[str], fast: bool)`.
+`engine/src/ai_guard/stacks/<name>.py` exports `CHECKS: list[Check]`, with `Check(name: str, argv: list[str], fast: bool, runtime: bool = False)`. Registered stacks: `python` (below), `typescript` ([stack-typescript.md](stack-typescript.md)), and `media` ([stack-media.md](stack-media.md), `runtime=True` checks run only with `ai-guard verify --runtime`).
 
 Python stack, in order:
 
@@ -65,7 +65,7 @@ Python stack, in order:
 1. Compatibility gate.
 2. Guardrails `--working` (scan, protected files, hooksPath).
 3. Task gates: Tier 2 → `spec_gate`; Tier 1 → line budget (task-workflow). Skipped in idle.
-4. Stack checks (all, or `fast` only with `--fast`).
+4. Stack checks (all non-runtime checks by default; `fast` only with `--fast`; include `runtime=True` checks with `--runtime`; combining `--fast` and `--runtime` exits 2).
 5. All pass and no `--no-report` → write `.verify/REPORT.md`. Any failure → delete an existing `REPORT.md` (it is stale).
 
 ### 2.4 `REPORT.md`
@@ -104,7 +104,7 @@ All checks passed.
 | ruff-lint | 0.4 |
 ```
 
-`task` is `none` and `tier` is `none` in idle. `gates` records passed engine gates (`guardrails`, plus `spec-gate` in Tier 2 or `tier1-budget` in Tier 1). When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`.
+`task` is `none` and `tier` is `none` in idle. `gates` records passed engine gates (`guardrails`, plus `spec-gate` in Tier 2 or `tier1-budget` in Tier 1). When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`. When `verify --runtime` runs media checks, `checks:` includes `media-probe` and `media-decode`, and `write_report` appends a `## Media evidence` table (`| file | duration_s | video | audio | decode |`) after the check timing table (see [stack-media.md](stack-media.md)).
 
 ### 2.5 `check --staged` (pre-commit pipeline)
 
@@ -124,6 +124,7 @@ All checks passed.
 - In idle, fast checks run on the working tree, not the staged snapshot. Accepted: CI is the authority.
 - In task mode, step 6 protects against a forged `REPORT.md`: the fingerprint can be copied, but the fast checks still run.
 - Stage phasing: step 4 (adapter drift) is a no-op hook in S2 and wired in S4; steps 5, 7, and 8 (task mode) are wired in S3; guardrail or `hooksPath` failures in steps 2–3 fail fast before running fast stack checks in step 6.
+- Step 6 (`Fast stack checks`) and `ai-guard ci` run with `include_runtime=False`, so `runtime=True` checks never run during pre-commit or CI.
 
 ## 3. Edge cases
 
