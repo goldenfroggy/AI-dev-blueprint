@@ -1,0 +1,15 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "h264",
+      "codec_type": "video",
+      "width": 0,
+      "height": 1080
+    }
+  ],
+  "format": {
+    "format_name": "mp4",
+    "duration": "4.000000"
+  }
+}

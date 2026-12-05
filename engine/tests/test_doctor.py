@@ -835,6 +835,80 @@ class DoctorTests(unittest.TestCase):
             finally:
                 _make_tree_writable(base)
 
+    def test_media_stack_checks_local_and_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(
+                    root,
+                    {"stacks": ["python"], "harnesses": ["generic"]},
+                )
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+
+                # Non-media stack omits ffprobe and ffmpeg locally and in CI.
+                py_local = run_doctor(root, engine_version="0.1.3", probes=_healthy_probes(base))
+                self.assertEqual(self._by_name(py_local, "ffprobe"), [])
+                self.assertEqual(self._by_name(py_local, "ffmpeg"), [])
+
+                # Media stack locally fails when ffprobe or ffmpeg is missing.
+                unlock_repo(root, load_policy(root))
+                _write_blueprint(
+                    root,
+                    {"stacks": ["media"], "harnesses": ["generic"], "protected_files": []},
+                )
+                lock_repo(root, load_policy(root))
+
+                res_missing_both = run_doctor(
+                    root,
+                    engine_version="0.1.3",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_missing_both)
+                self.assertFalse(res_missing_both.passed)
+                self.assertEqual(self._by_name(res_missing_both, "ffprobe")[0].status, "fail")
+                self.assertEqual(self._by_name(res_missing_both, "ffmpeg")[0].status, "fail")
+                self.assertIn("https://ffmpeg.org/download.html", self._by_name(res_missing_both, "ffprobe")[0].fix or "")
+
+                res_only_probe = run_doctor(
+                    root,
+                    engine_version="0.1.3",
+                    probes=_healthy_probes(base, which_map={"ffprobe": "/usr/bin/ffprobe"}),
+                )
+                self._assert_actionable(res_only_probe)
+                self.assertFalse(res_only_probe.passed)
+                self.assertEqual(self._by_name(res_only_probe, "ffprobe")[0].status, "ok")
+                self.assertEqual(self._by_name(res_only_probe, "ffmpeg")[0].status, "fail")
+
+                res_both_ok = run_doctor(
+                    root,
+                    engine_version="0.1.3",
+                    probes=_healthy_probes(
+                        base,
+                        which_map={"ffprobe": "/usr/bin/ffprobe", "ffmpeg": "/usr/bin/ffmpeg"},
+                    ),
+                )
+                self._assert_actionable(res_both_ok)
+                self.assertTrue(res_both_ok.passed)
+                self.assertEqual(self._by_name(res_both_ok, "ffprobe")[0].status, "ok")
+                self.assertEqual(self._by_name(res_both_ok, "ffmpeg")[0].status, "ok")
+
+                # CI mode omits ffprobe and ffmpeg even when missing.
+                res_ci = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.3",
+                    probes=_healthy_probes(base),
+                )
+                self.assertTrue(res_ci.passed)
+                self.assertEqual(self._by_name(res_ci, "ffprobe"), [])
+                self.assertEqual(self._by_name(res_ci, "ffmpeg"), [])
+            finally:
+                _make_tree_writable(base)
+
 
 if __name__ == "__main__":
     unittest.main()

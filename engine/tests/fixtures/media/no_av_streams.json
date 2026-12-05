@@ -1,0 +1,13 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "subrip",
+      "codec_type": "subtitle"
+    }
+  ],
+  "format": {
+    "format_name": "matroska",
+    "duration": "10.000000"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "streams": [
+    {
+      "index": 0,
+      "codec_name": "aac",
+      "codec_type": "audio",
+      "sample_rate": "0",
+      "channels": 0
+    }
+  ],
+  "format": {
+    "format_name": "aac",
+    "duration": "4.000000"
+  }
+}

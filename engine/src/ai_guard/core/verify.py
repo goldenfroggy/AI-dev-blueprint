@@ -21,11 +21,12 @@ from ai_guard.core.guardrails import (
     format_findings,
     has_blocking_findings,
 )
-from ai_guard.core.policy import Policy
+from ai_guard.core.policy import MediaConfig, Policy
 from ai_guard.core.review import check_review_gate
 from ai_guard.core.spec_gate import run_task_gate
 from ai_guard.core.state import TaskState, load_state
 from ai_guard.stacks import Check, get_stack_checks
+from ai_guard.stacks.media import MediaFileEvidence, run_media_decode, run_media_probe
 
 REPORT_REL_PATH = Path(".verify") / "REPORT.md"
 _OUTPUT_TAIL_LINES = 40
@@ -42,6 +43,8 @@ _STACK_FIX_HINTS: dict[str, str] = {
     "depcruise": "Fix the layer or circular dependency violation so imports respect .dependency-cruiser.cjs.",
     "tsc": "Fix the TypeScript compiler errors at the reported file and line numbers (or run 'npm exec --no -- tsc --noEmit').",
     "vitest": "Fix the failing implementation or test assertions so 'npm exec --no -- vitest run' passes.",
+    "media-probe": "Render valid media output into .verify/media/ (or check media constraints in .blueprint.json) and re-run 'ai-guard verify --runtime'.",
+    "media-decode": "Fix the corrupt stream or encoding pipeline reported by ffmpeg above and re-run 'ai-guard verify --runtime'.",
 }
 
 CommandRunner = Callable[[Sequence[str], Path], tuple[int, str]]
@@ -79,6 +82,7 @@ class StackRunResult:
     passed: bool
     results: tuple[CheckRunResult, ...]
     failed: CheckRunResult | None = None
+    media_evidence: tuple[MediaFileEvidence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +130,14 @@ def _tool_missing_error(tool: str) -> ToolMissingError:
         return ToolMissingError(
             "npm not found on PATH; install Node.js 20+ LTS (https://nodejs.org/) to run TypeScript stack checks"
         )
+    if tool == "ffprobe":
+        return ToolMissingError(
+            "ffprobe not found on PATH; install FFmpeg (https://ffmpeg.org/download.html) to run media runtime checks"
+        )
+    if tool == "ffmpeg":
+        return ToolMissingError(
+            "ffmpeg not found on PATH; install FFmpeg (https://ffmpeg.org/download.html) to run media runtime checks"
+        )
     return ToolMissingError(f"Required tool {tool!r} not found on PATH")
 
 
@@ -167,16 +179,38 @@ def run_stack_checks(
     stacks: Sequence[str],
     *,
     fast_only: bool = False,
+    include_runtime: bool = False,
+    media_config: MediaConfig | None = None,
     runner: CommandRunner | None = None,
 ) -> StackRunResult:
     """Run stack checks sequentially, stopping at the first failure."""
-    checks: tuple[Check, ...] = get_stack_checks(stacks, fast_only=fast_only)
+    checks: tuple[Check, ...] = get_stack_checks(
+        stacks,
+        fast_only=fast_only,
+        include_runtime=include_runtime,
+    )
     exec_fn = _default_runner if runner is None else runner
+    active_media_config = MediaConfig() if media_config is None else media_config
     results: list[CheckRunResult] = []
+    media_evidence: tuple[MediaFileEvidence, ...] = ()
 
     for check in checks:
         start = time.monotonic()
-        returncode, output = exec_fn(check.argv, repo_root)
+        if check.name == "media-probe":
+            returncode, output, media_evidence = run_media_probe(
+                repo_root,
+                active_media_config,
+                exec_fn,
+            )
+        elif check.name == "media-decode":
+            returncode, output, media_evidence = run_media_decode(
+                repo_root,
+                active_media_config,
+                exec_fn,
+                probed=media_evidence,
+            )
+        else:
+            returncode, output = exec_fn(check.argv, repo_root)
         elapsed = time.monotonic() - start
         entry = CheckRunResult(
             name=check.name,
@@ -193,7 +227,12 @@ def run_stack_checks(
                 failed=entry,
             )
 
-    return StackRunResult(passed=True, results=tuple(results), failed=None)
+    return StackRunResult(
+        passed=True,
+        results=tuple(results),
+        failed=None,
+        media_evidence=media_evidence,
+    )
 
 
 def report_path(repo_root: Path) -> Path:
@@ -210,6 +249,10 @@ def delete_report(repo_root: Path) -> bool:
     return False
 
 
+def _escape_table_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
 def write_report(
     repo_root: Path,
     *,
@@ -220,6 +263,7 @@ def write_report(
     tier: str,
     results: Sequence[CheckRunResult],
     gates: Sequence[GateRunResult] = (),
+    media_evidence: Sequence[MediaFileEvidence] = (),
     created: str | None = None,
 ) -> Path:
     """Write .verify/REPORT.md with front-matter and timing summary."""
@@ -269,6 +313,22 @@ def write_report(
     )
     for item in results:
         body_lines.append(f"| {item.name} | {item.seconds:.1f} |")
+    if media_evidence:
+        body_lines.extend(
+            [
+                "",
+                "## Media evidence",
+                "",
+                "| file | duration_s | video | audio | decode |",
+                "| :--- | ---: | :--- | :--- | :--- |",
+            ]
+        )
+        for ev in media_evidence:
+            body_lines.append(
+                f"| {_escape_table_cell(ev.path)} | {ev.duration_s:.2f} | "
+                f"{_escape_table_cell(ev.video)} | {_escape_table_cell(ev.audio)} | "
+                f"{_escape_table_cell(ev.decode)} |"
+            )
     body = "\n".join(body_lines) + "\n"
 
     with target.open("w", encoding="utf-8", newline="\n") as handle:
@@ -316,6 +376,7 @@ def run_verify(
     policy: Policy,
     *,
     fast: bool = False,
+    runtime: bool = False,
     no_report: bool = False,
     engine_version: str = __version__,
     task_gate: TaskGateFn | None = None,
@@ -372,6 +433,8 @@ def run_verify(
             repo_root,
             policy.stacks,
             fast_only=fast,
+            include_runtime=runtime,
+            media_config=policy.media,
             runner=runner,
         )
     except ToolMissingError:
@@ -411,6 +474,7 @@ def run_verify(
         tier=str(state.tier) if state.tier is not None else "none",
         results=stack_result.results,
         gates=tuple(passed_gates),
+        media_evidence=stack_result.media_evidence,
     )
     return VerifyResult(
         passed=True,

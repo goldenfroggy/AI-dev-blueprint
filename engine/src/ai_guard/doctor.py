@@ -210,6 +210,33 @@ def _check_typescript_stack(
     return (node_check, npm_check, modules_check)
 
 
+def _check_media_stack(probes: DoctorProbes) -> tuple[DoctorCheck, ...]:
+    which_fn = shutil.which if probes.which is None else probes.which
+    ffprobe_bin = which_fn("ffprobe")
+    ffprobe_check = (
+        DoctorCheck("ffprobe", "ok", ffprobe_bin)
+        if ffprobe_bin is not None
+        else DoctorCheck(
+            "ffprobe",
+            "fail",
+            "ffprobe not found on PATH",
+            fix="Install FFmpeg (https://ffmpeg.org/download.html) and ensure 'ffprobe' is on PATH.",
+        )
+    )
+    ffmpeg_bin = which_fn("ffmpeg")
+    ffmpeg_check = (
+        DoctorCheck("ffmpeg", "ok", ffmpeg_bin)
+        if ffmpeg_bin is not None
+        else DoctorCheck(
+            "ffmpeg",
+            "fail",
+            "ffmpeg not found on PATH",
+            fix="Install FFmpeg (https://ffmpeg.org/download.html) and ensure 'ffmpeg' is on PATH.",
+        )
+    )
+    return (ffprobe_check, ffmpeg_check)
+
+
 def _policy_fix_hint(repo_root: Path, exc: PolicyError) -> str:
     if not (repo_root / POLICY_FILENAME).exists():
         return (
@@ -593,6 +620,8 @@ def run_doctor(
     checks: list[DoctorCheck] = [engine_check, git_check, uv_check]
     if policy is not None and "typescript" in policy.stacks:
         checks.extend(_check_typescript_stack(repo_root, active_probes, ci=ci))
+    if policy is not None and "media" in policy.stacks and not ci:
+        checks.extend(_check_media_stack(active_probes))
 
     if not ci:
         checks.append(_check_hooks_path(repo_root, active_probes))

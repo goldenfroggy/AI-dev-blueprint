@@ -25,6 +25,7 @@ from ai_guard.core.verify import (
     write_report,
 )
 from ai_guard.stacks import STACK_REGISTRY, get_stack_checks
+from ai_guard.stacks.media import CHECKS as MEDIA_CHECKS
 from ai_guard.stacks.python import CHECKS as PYTHON_CHECKS
 from ai_guard.stacks.typescript import CHECKS as TYPESCRIPT_CHECKS
 
@@ -129,6 +130,42 @@ class StackRegistryTests(unittest.TestCase):
             [c.name for c in multi_fast],
             ["ruff-lint", "ruff-format", "import-linter", "biome-check", "depcruise"],
         )
+
+    def test_media_stack_runtime_filtering_and_fix_hints(self) -> None:
+        self.assertIn("media", STACK_REGISTRY)
+        self.assertTrue(all(c.runtime for c in MEDIA_CHECKS))
+        self.assertEqual([c.name for c in MEDIA_CHECKS], ["media-probe", "media-decode"])
+        self.assertEqual(get_stack_checks(["media"]), ())
+        self.assertEqual(get_stack_checks(["media"], fast_only=True, include_runtime=True), ())
+        self.assertEqual(
+            [c.name for c in get_stack_checks(["python", "media"])],
+            ["ruff-lint", "ruff-format", "import-linter", "pyright", "pytest"],
+        )
+        self.assertEqual(
+            [c.name for c in get_stack_checks(["python", "media"], include_runtime=True)],
+            [
+                "ruff-lint",
+                "ruff-format",
+                "import-linter",
+                "pyright",
+                "pytest",
+                "media-probe",
+                "media-decode",
+            ],
+        )
+
+        for name in ("media-probe", "media-decode"):
+            with self.subTest(check=name):
+                entry = CheckRunResult(
+                    name=name,
+                    argv=(name,),
+                    returncode=1,
+                    seconds=0.1,
+                    output_tail=("error detail",),
+                )
+                formatted = format_stack_failure(entry)
+                self.assertIn(f"check failed: {name} (exit 1)", formatted)
+                self.assertIn("fix:", formatted)
 
 
 class StackRunnerTests(unittest.TestCase):
@@ -364,6 +401,28 @@ class VerifyPipelineTests(unittest.TestCase):
             self.assertTrue(report_path(root).is_file())
             self.assertEqual(len(ran), 8)
             self.assertEqual(len(read_report(root).checks), 5)
+
+    def test_verify_runtime_without_media_stack_runs_static_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            policy = _write_blueprint(root, stacks=["python"])
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "initial")
+
+            ran: list[list[str]] = []
+
+            def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                ran.append(list(argv))  # type: ignore[arg-type]
+                return 0, "ok"
+
+            res = run_verify(root, policy, runtime=True, runner=fake_runner)
+            self.assertTrue(res.passed)
+            self.assertEqual(len(ran), 5)
+            self.assertEqual(
+                read_report(root).checks,
+                ("ruff-lint", "ruff-format", "import-linter", "pyright", "pytest"),
+            )
 
     def test_failures_delete_stale_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

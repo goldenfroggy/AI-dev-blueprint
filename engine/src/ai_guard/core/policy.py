@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ POLICY_FILENAME = ".blueprint.json"
 SUPPORTED_SCHEMAS: frozenset[int] = frozenset({1})
 DEFAULT_SOURCE_DIRS: tuple[str, ...] = ("src/**", "tests/**")
 DEFAULT_TIER1_MAX_LINES: int = 30
+DEFAULT_MEDIA_PATHS: tuple[str, ...] = (".verify/media/**",)
 
 _REQUIRED_KEYS = frozenset(
     {
@@ -30,10 +32,24 @@ _OPTIONAL_KEYS = frozenset(
         "guardrail_allow",
         "deny_extra",
         "tier1_max_lines",
+        "media",
     }
 )
 _KNOWN_KEYS = _REQUIRED_KEYS | _OPTIONAL_KEYS
 _ALLOW_KEYS = frozenset({"path", "pattern", "reason"})
+_MEDIA_KEYS = frozenset(
+    {
+        "paths",
+        "require_video",
+        "require_audio",
+        "min_duration",
+        "max_duration",
+        "min_width",
+        "min_height",
+        "allowed_video_codecs",
+        "allowed_audio_codecs",
+    }
+)
 
 
 class PolicyError(ValueError):
@@ -47,6 +63,21 @@ class AllowRule:
     path: str
     pattern: str
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class MediaConfig:
+    """Optional media verification configuration from .blueprint.json."""
+
+    paths: tuple[str, ...] = DEFAULT_MEDIA_PATHS
+    require_video: bool = False
+    require_audio: bool = False
+    min_duration: float | None = None
+    max_duration: float | None = None
+    min_width: int | None = None
+    min_height: int | None = None
+    allowed_video_codecs: tuple[str, ...] | None = None
+    allowed_audio_codecs: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +95,7 @@ class Policy:
     guardrail_allow: tuple[AllowRule, ...]
     deny_extra: tuple[str, ...]
     tier1_max_lines: int
+    media: MediaConfig = MediaConfig()
 
 
 def _is_strict_int(value: object) -> bool:
@@ -144,6 +176,129 @@ def _parse_deny_extra(value: object, source: str) -> tuple[str, ...]:
                 f"{source}: 'deny_extra'[{idx}] invalid regex {pattern!r}: {exc}"
             ) from exc
     return patterns
+
+
+def _require_bool_field(value: object, field: str, source: str) -> bool:
+    if not isinstance(value, bool):
+        raise PolicyError(f"{source}: {field!r} must be a boolean")
+    return value
+
+
+def _require_positive_number_or_none(
+    value: object,
+    field: str,
+    source: str,
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PolicyError(f"{source}: {field!r} must be a positive number or null")
+    num = float(value)
+    if not math.isfinite(num) or num <= 0:
+        raise PolicyError(f"{source}: {field!r} must be a finite number > 0")
+    return num
+
+
+def _require_positive_int_or_none(
+    value: object,
+    field: str,
+    source: str,
+) -> int | None:
+    if value is None:
+        return None
+    if not _is_strict_int(value) or value < 1:
+        raise PolicyError(f"{source}: {field!r} must be an integer >= 1 or null")
+    return value
+
+
+def _parse_media(value: object, source: str) -> MediaConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'media' must be an object")
+
+    unknown = sorted(set(value.keys()) - _MEDIA_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'media' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    if "paths" in value:
+        paths = _require_str_list(
+            value["paths"], "media.paths", source, normalize_glob=True
+        )
+        if not paths:
+            raise PolicyError(f"{source}: 'media.paths' must be a non-empty list")
+    else:
+        paths = DEFAULT_MEDIA_PATHS
+
+    require_video = (
+        _require_bool_field(value["require_video"], "media.require_video", source)
+        if "require_video" in value
+        else False
+    )
+    require_audio = (
+        _require_bool_field(value["require_audio"], "media.require_audio", source)
+        if "require_audio" in value
+        else False
+    )
+    min_duration = (
+        _require_positive_number_or_none(
+            value["min_duration"], "media.min_duration", source
+        )
+        if "min_duration" in value
+        else None
+    )
+    max_duration = (
+        _require_positive_number_or_none(
+            value["max_duration"], "media.max_duration", source
+        )
+        if "max_duration" in value
+        else None
+    )
+    if (
+        min_duration is not None
+        and max_duration is not None
+        and min_duration > max_duration
+    ):
+        raise PolicyError(
+            f"{source}: 'media.min_duration' ({min_duration}) must be <= 'media.max_duration' ({max_duration})"
+        )
+
+    min_width = (
+        _require_positive_int_or_none(value["min_width"], "media.min_width", source)
+        if "min_width" in value
+        else None
+    )
+    min_height = (
+        _require_positive_int_or_none(value["min_height"], "media.min_height", source)
+        if "min_height" in value
+        else None
+    )
+    allowed_video_codecs = (
+        _require_str_list(
+            value["allowed_video_codecs"], "media.allowed_video_codecs", source
+        )
+        if value.get("allowed_video_codecs") is not None
+        else None
+    )
+    allowed_audio_codecs = (
+        _require_str_list(
+            value["allowed_audio_codecs"], "media.allowed_audio_codecs", source
+        )
+        if value.get("allowed_audio_codecs") is not None
+        else None
+    )
+
+    return MediaConfig(
+        paths=paths,
+        require_video=require_video,
+        require_audio=require_audio,
+        min_duration=min_duration,
+        max_duration=max_duration,
+        min_width=min_width,
+        min_height=min_height,
+        allowed_video_codecs=allowed_video_codecs,
+        allowed_audio_codecs=allowed_audio_codecs,
+    )
 
 
 def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
@@ -227,6 +382,8 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
     else:
         tier1_max_lines = DEFAULT_TIER1_MAX_LINES
 
+    media = _parse_media(data["media"], source) if "media" in data else MediaConfig()
+
     return Policy(
         schema_version=schema_version,
         engine=engine,
@@ -239,6 +396,7 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
         guardrail_allow=guardrail_allow,
         deny_extra=deny_extra,
         tier1_max_lines=tier1_max_lines,
+        media=media,
     )
 
 
