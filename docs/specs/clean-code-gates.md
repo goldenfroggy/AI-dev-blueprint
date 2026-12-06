@@ -1,5 +1,5 @@
 ---
-status: DRAFT
+status: APPROVED
 tier: 2
 touch:
   - engine/src/ai_guard/core/policy.py
