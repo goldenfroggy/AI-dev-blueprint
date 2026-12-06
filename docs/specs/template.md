@@ -156,7 +156,7 @@ Front-matter `status: DRAFT`, `tier: 2`, `touch:` (task-workflow §2.2), followe
 
 - `requires-python = ">=3.10"` and `hatchling` build backend (`[tool.hatch.build.targets.wheel] packages = ["src/{{ package_name }}"]`) so `uv sync` installs the package for `pytest`, `pyright`, and `import-linter`.
 - Dev dependency group: `ruff`, `pyright`, `pytest`, `import-linter` (plus `"pytest-cov"` and `"vulture"` when `enable_clean_code_gates` is true; optional: `hypothesis`).
-- Ruff: `select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM"]` (`E722` + `BLE001` ban bare and blind `except`).
+- Ruff: `select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM", "C90", "N", "ARG", "PLR"]` (`E722` + `BLE001` ban bare and blind `except`; `C90`/`N`/`ARG`/`PLR` enforce complexity/naming/size limits with `max-complexity = 10`, `max-args = 6`, `max-branches = 12`, `max-statements = 50`; `tests/**` ignores `PLR2004`, `ARG`).
 - Pyright: `typeCheckingMode = "strict"`, `include = ["src", "tests"]`.
 - Pytest: `testpaths = ["tests"]`, `addopts = "-q --strict-markers"`.
 
