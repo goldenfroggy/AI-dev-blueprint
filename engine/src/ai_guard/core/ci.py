@@ -116,6 +116,7 @@ def run_ci(
         repo_root,
         policy.stacks,
         fast_only=False,
+        clean_code_config=policy.clean_code,
         runner=runner,
     )
 

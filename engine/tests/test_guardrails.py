@@ -210,7 +210,7 @@ class ParseUnifiedDiffTests(unittest.TestCase):
 
 
 class PatternCatalogAndScanTests(unittest.TestCase):
-    def test_catalog_contains_exact_eleven_patterns_and_categories(self) -> None:
+    def test_catalog_contains_exact_patterns_and_categories(self) -> None:
         expected = {
             "noqa": "lint-bypass",
             "ruff-noqa": "lint-bypass",
@@ -223,6 +223,7 @@ class PatternCatalogAndScanTests(unittest.TestCase):
             "pytest-skip": "test-weakening",
             "unittest-skip": "test-weakening",
             "js-skip-only": "test-weakening",
+            "pragma-no-cover": "coverage-bypass",
         }
         actual = {p.id: p.category for p in PATTERNS}
         self.assertEqual(actual, expected)
@@ -255,6 +256,7 @@ class PatternCatalogAndScanTests(unittest.TestCase):
                 ("src/patterns.py", 10, "js-skip-only"),
                 ("src/patterns.py", 11, "noqa"),
                 ("src/patterns.py", 14, "ruff-noqa"),
+                ("src/patterns.py", 16, "pragma-no-cover"),
                 ("src/patterns.ts", 1, "eslint-disable"),
                 ("src/patterns.ts", 2, "ts-ignore"),
                 ("src/patterns.ts", 3, "ts-ignore"),
@@ -381,6 +383,39 @@ class PatternCatalogAndScanTests(unittest.TestCase):
         )
         self.assertTrue(all(f.hint for f in findings))
         self.assertIn("fix:", format_findings(findings))
+
+    def test_pragma_no_cover_blocked_ignored_outside_source_and_allowable(self) -> None:
+        diffs = (
+            FileDiff(
+                path="src/mod.py",
+                status="modified",
+                added_lines=(AddedLine(4, "    return 0  # pragma:  no cover"),),
+            ),
+            FileDiff(
+                path="docs/guide.md",
+                status="modified",
+                added_lines=(AddedLine(2, "example # pragma: no cover"),),
+            ),
+        )
+        findings = scan_file_diffs(diffs, source_dirs=DEFAULT_SOURCE_DIRS)
+        self.assertEqual([(f.path, f.line_no, f.rule) for f in findings], [("src/mod.py", 4, "pragma-no-cover")])
+        self.assertIn("exclude_lines", findings[0].hint or "")
+        self.assertIn("fix:", format_findings(findings))
+        self.assertTrue(has_blocking_findings(findings))
+
+        allowed = scan_file_diffs(
+            diffs,
+            source_dirs=DEFAULT_SOURCE_DIRS,
+            allow_rules=(
+                AllowRule(
+                    path="src/mod.py",
+                    pattern="pragma-no-cover",
+                    reason="platform guard",
+                ),
+            ),
+        )
+        self.assertFalse(has_blocking_findings(allowed))
+        self.assertTrue(allowed[0].allowed)
 
 
 class FormatFindingsTests(unittest.TestCase):

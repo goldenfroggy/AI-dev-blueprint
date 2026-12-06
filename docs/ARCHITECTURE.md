@@ -126,6 +126,7 @@ ai-dev-blueprint/
 | Template | Copier questions, rendered files, Python / TypeScript / Media presets | [template.md](specs/template.md) |
 | TypeScript stack | `npm` preset, Biome/tsc/dependency-cruiser/Vitest checks, Playwright opt-in, multi-stack layout | [stack-typescript.md](specs/stack-typescript.md) |
 | Media stack | `verify --runtime` (`ffprobe` metadata/constraints + `ffmpeg` null decode), `## Media evidence` in `REPORT.md`, local `doctor` FFmpeg checks | [stack-media.md](specs/stack-media.md) |
+| Clean-code gates | Opt-in Python `pytest --cov` and `vulture` gates, `pragma-no-cover` guardrail, `COVERAGE_FILE` isolation | [clean-code-gates.md](specs/clean-code-gates.md) |
 | CI | `ai-guard ci`, project workflow, blueprint workflow | [ci.md](specs/ci.md) |
 
 ## 7. Enforcement layers
@@ -169,6 +170,7 @@ Detail: [adapters.md](specs/adapters.md) and [task-workflow.md](specs/task-workf
 | `docs/specs/<feature>.md` | Yes | Active spec during execute | `[Planner]`; human approves |
 | `<git-dir>/ai-guard/state.json` | No (inside `.git`) | n/a | `ai-guard task *`, `lock`, `unlock` |
 | `.verify/REPORT.md`, `REVIEW_BUNDLE.md`, `REVIEW.md` | No (gitignored) | n/a | `verify`, `task review`, `[Reviewer]` |
+| `.verify/.coverage` | No (gitignored) | n/a | `verify` (`pytest-cov`, via `COVERAGE_FILE`) |
 | `.verify/media/**` | No (gitignored) | n/a | Project media render pipeline (verified by `verify --runtime`) |
 
 ## 10. Workflow

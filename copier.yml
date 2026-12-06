@@ -26,6 +26,10 @@ package_name:
   when: "{{ 'python' in stacks }}"
   default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
   validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% elif 'typescript' in stacks and package_name in ['core', 'infra', 'ui'] %}package_name cannot be 'core', 'infra', or 'ui' when typescript stack is enabled{% endif %}"
+enable_clean_code_gates:
+  type: bool
+  default: false
+  when: "{{ 'python' in stacks }}"
 enable_playwright:
   type: bool
   default: false

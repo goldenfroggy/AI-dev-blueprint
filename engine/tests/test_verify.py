@@ -11,7 +11,13 @@ from unittest import mock
 
 from ai_guard.core.fingerprint import compute_tree_fingerprint
 from ai_guard.core.guardrails import Finding
-from ai_guard.core.policy import Policy, load_policy
+from ai_guard.core.policy import (
+    CleanCodeConfig,
+    CoverageGateConfig,
+    Policy,
+    VultureGateConfig,
+    load_policy,
+)
 from ai_guard.core.state import TaskState, save_state
 from ai_guard.core.verify import (
     CheckRunResult,
@@ -248,6 +254,55 @@ class StackRunnerTests(unittest.TestCase):
                 formatted = format_stack_failure(entry)
                 self.assertIn(f"check failed: {name} (exit 1)", formatted)
                 self.assertIn("fix:", formatted)
+
+    def test_clean_code_stack_checks_coverage_env_isolation_and_hints(self) -> None:
+        cc = CleanCodeConfig(
+            coverage=CoverageGateConfig(enabled=True, min_percent=85, source=("src",)),
+            vulture=VultureGateConfig(enabled=True, paths=("src",), min_confidence=80),
+        )
+        completed = mock.Mock(returncode=0, stdout="ok\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/uv"),
+                mock.patch("subprocess.run", return_value=completed) as run_mock,
+            ):
+                res = run_stack_checks(root, ["python"], clean_code_config=cc)
+
+            self.assertTrue(res.passed)
+            self.assertEqual(
+                [r.name for r in res.results],
+                ["ruff-lint", "ruff-format", "import-linter", "pyright", "pytest-cov", "vulture"],
+            )
+            self.assertTrue((root / ".verify").is_dir())
+            cov_call = run_mock.call_args_list[4]
+            self.assertEqual(
+                cov_call.kwargs["env"]["COVERAGE_FILE"],
+                str((root / ".verify" / ".coverage").resolve()),
+            )
+            self.assertIsNone(run_mock.call_args_list[0].kwargs["env"])
+
+        missing_cov = format_stack_failure(
+            CheckRunResult(
+                name="pytest-cov",
+                argv=("uv", "run", "pytest"),
+                returncode=4,
+                seconds=0.1,
+                output_tail=("ERROR: unrecognized arguments: --cov=src",),
+            )
+        )
+        self.assertIn("Install pytest-cov:", missing_cov)
+
+        missing_vul = format_stack_failure(
+            CheckRunResult(
+                name="vulture",
+                argv=("uv", "run", "vulture", "src"),
+                returncode=2,
+                seconds=0.1,
+                output_tail=("error: Failed to spawn: `vulture`",),
+            )
+        )
+        self.assertIn("Install vulture:", missing_vul)
 
 
 class ReportTests(unittest.TestCase):

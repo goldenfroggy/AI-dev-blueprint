@@ -57,6 +57,8 @@ Python stack, in order:
 | `pyright` | `uv run pyright` | No |
 | `pytest` | `uv run pytest -q` | No |
 
+When `clean_code.coverage.enabled` is true in `.blueprint.json`, `pytest` is replaced by `pytest-cov` (running with `COVERAGE_FILE=.verify/.coverage` so `.coverage` never pollutes the repo root); when `clean_code.vulture.enabled` is true, `vulture` is appended (`fast=False`). See [clean-code-gates.md](clean-code-gates.md).
+
 - Stacks are enabled by `.blueprint.json` `stacks`. From S2, `policy.py` validates `stacks` against the stack registry at load time so an unknown stack name exits 3 (`PolicyError`, matching `engine-cli.md` §2.3). `uv` missing → exit 3 with a hint.
 - Checks run sequentially and stop at the first failure. The failing check prints its name and the last 40 lines of combined output.
 
@@ -104,7 +106,7 @@ All checks passed.
 | ruff-lint | 0.4 |
 ```
 
-`task` is `none` and `tier` is `none` in idle. `gates` records passed engine gates (`guardrails`, plus `spec-gate` in Tier 2 or `tier1-budget` in Tier 1). When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`. When `verify --runtime` runs media checks, `checks:` includes `media-probe` and `media-decode`, and `write_report` appends a `## Media evidence` table (`| file | duration_s | video | audio | decode |`) after the check timing table (see [stack-media.md](stack-media.md)).
+`task` is `none` and `tier` is `none` in idle. `gates` records passed engine gates (`guardrails`, plus `spec-gate` in Tier 2 or `tier1-budget` in Tier 1). When `stacks` is empty (0 checks run), `checks:` is emitted as an empty list key (zero `  - item` lines), which `frontmatter.py` accepts as `list[str]`. When `clean_code` gates are enabled, `checks:` lists `pytest-cov` and/or `vulture`. When `verify --runtime` runs media checks, `checks:` includes `media-probe` and `media-decode`, and `write_report` appends a `## Media evidence` table (`| file | duration_s | video | audio | decode |`) after the check timing table (see [stack-media.md](stack-media.md)).
 
 ### 2.5 `check --staged` (pre-commit pipeline)
 

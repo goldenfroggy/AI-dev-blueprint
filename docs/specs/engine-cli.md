@@ -95,6 +95,7 @@ The v2 `clean-plan` command is folded into `task done`.
 | `deny_extra` | No | list[regex] | Extra `PreShell` deny patterns; projects can add, never remove |
 | `tier1_max_lines` | No | int | Default 30 |
 | `media` | No | object | Optional media verification config (`paths` default `[".verify/media/**"]`, stream/duration/codec constraints); see [stack-media.md](stack-media.md) |
+| `clean_code` | No | object | Optional Python clean-code gates (`coverage` + `vulture`, both disabled by default); see [clean-code-gates.md](clean-code-gates.md) |
 
 Unknown keys → exit 3 naming the key (catches typos). Missing required keys → exit 3.
 

@@ -23,5 +23,18 @@
   "tier1_max_lines": 30{% if 'media' in stacks %},
   "media": {
     "paths": [".verify/media/**"]
+  }{% endif %}{% if 'python' in stacks and enable_clean_code_gates %},
+  "clean_code": {
+    "coverage": {
+      "enabled": true,
+      "min_percent": 80,
+      "source": ["src"]
+    },
+    "vulture": {
+      "enabled": true,
+      "paths": ["src"],
+      "min_confidence": 80,
+      "whitelist": null
+    }
   }{% endif %}
 }

@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ai_guard.core.globs import normalize_path
 from ai_guard.core.version import Clause, VersionError, parse_range
 
 POLICY_FILENAME = ".blueprint.json"
@@ -15,6 +16,10 @@ SUPPORTED_SCHEMAS: frozenset[int] = frozenset({1})
 DEFAULT_SOURCE_DIRS: tuple[str, ...] = ("src/**", "tests/**")
 DEFAULT_TIER1_MAX_LINES: int = 30
 DEFAULT_MEDIA_PATHS: tuple[str, ...] = (".verify/media/**",)
+DEFAULT_COVERAGE_MIN_PERCENT: float = 80.0
+DEFAULT_COVERAGE_SOURCE: tuple[str, ...] = ("src",)
+DEFAULT_VULTURE_PATHS: tuple[str, ...] = ("src",)
+DEFAULT_VULTURE_MIN_CONFIDENCE: int = 80
 
 _REQUIRED_KEYS = frozenset(
     {
@@ -33,10 +38,14 @@ _OPTIONAL_KEYS = frozenset(
         "deny_extra",
         "tier1_max_lines",
         "media",
+        "clean_code",
     }
 )
 _KNOWN_KEYS = _REQUIRED_KEYS | _OPTIONAL_KEYS
 _ALLOW_KEYS = frozenset({"path", "pattern", "reason"})
+_CLEAN_CODE_KEYS = frozenset({"coverage", "vulture"})
+_COVERAGE_GATE_KEYS = frozenset({"enabled", "min_percent", "source"})
+_VULTURE_GATE_KEYS = frozenset({"enabled", "paths", "min_confidence", "whitelist"})
 _MEDIA_KEYS = frozenset(
     {
         "paths",
@@ -81,6 +90,33 @@ class MediaConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class CoverageGateConfig:
+    """Optional pytest-cov coverage gate configuration."""
+
+    enabled: bool = False
+    min_percent: float = DEFAULT_COVERAGE_MIN_PERCENT
+    source: tuple[str, ...] = DEFAULT_COVERAGE_SOURCE
+
+
+@dataclass(frozen=True, slots=True)
+class VultureGateConfig:
+    """Optional vulture dead-code gate configuration."""
+
+    enabled: bool = False
+    paths: tuple[str, ...] = DEFAULT_VULTURE_PATHS
+    min_confidence: int = DEFAULT_VULTURE_MIN_CONFIDENCE
+    whitelist: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CleanCodeConfig:
+    """Optional clean-code gate configuration from .blueprint.json."""
+
+    coverage: CoverageGateConfig = CoverageGateConfig()
+    vulture: VultureGateConfig = VultureGateConfig()
+
+
+@dataclass(frozen=True, slots=True)
 class Policy:
     """Validated configuration loaded from .blueprint.json."""
 
@@ -96,6 +132,7 @@ class Policy:
     deny_extra: tuple[str, ...]
     tier1_max_lines: int
     media: MediaConfig = MediaConfig()
+    clean_code: CleanCodeConfig = CleanCodeConfig()
 
 
 def _is_strict_int(value: object) -> bool:
@@ -301,6 +338,150 @@ def _parse_media(value: object, source: str) -> MediaConfig:
     )
 
 
+def _require_repo_relative_path(value: object, field: str, source: str) -> str:
+    raw = _require_non_empty_str(value, field, source)
+    if raw.startswith("/") or raw.startswith("\\"):
+        raise PolicyError(f"{source}: {field!r} must be a repo-relative path")
+    norm = normalize_path(raw)
+    if not norm or not norm.strip() or norm.startswith("/"):
+        raise PolicyError(f"{source}: {field!r} must be a repo-relative path")
+    if len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":":
+        raise PolicyError(f"{source}: {field!r} must not contain a drive letter")
+    if ".." in norm.split("/"):
+        raise PolicyError(f"{source}: {field!r} must not contain '..' segments")
+    return norm
+
+
+def _require_repo_relative_path_list(
+    value: object,
+    field: str,
+    source: str,
+) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise PolicyError(f"{source}: {field!r} must be a non-empty list of paths")
+    return tuple(
+        _require_repo_relative_path(elem, f"{field}[{idx}]", source)
+        for idx, elem in enumerate(value)
+    )
+
+
+def _parse_coverage_gate(value: object, source: str) -> CoverageGateConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'clean_code.coverage' must be an object")
+
+    unknown = sorted(set(value.keys()) - _COVERAGE_GATE_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'clean_code.coverage' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    enabled = (
+        _require_bool_field(value["enabled"], "clean_code.coverage.enabled", source)
+        if "enabled" in value
+        else False
+    )
+
+    if "min_percent" in value:
+        raw_min = value["min_percent"]
+        if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)):
+            raise PolicyError(
+                f"{source}: 'clean_code.coverage.min_percent' must be a number in (0, 100]"
+            )
+        min_percent = float(raw_min)
+        if not math.isfinite(min_percent) or not (0 < min_percent <= 100):
+            raise PolicyError(
+                f"{source}: 'clean_code.coverage.min_percent' must be a finite number in (0, 100]"
+            )
+    else:
+        min_percent = DEFAULT_COVERAGE_MIN_PERCENT
+
+    cov_source = (
+        _require_repo_relative_path_list(
+            value["source"], "clean_code.coverage.source", source
+        )
+        if "source" in value
+        else DEFAULT_COVERAGE_SOURCE
+    )
+
+    return CoverageGateConfig(
+        enabled=enabled,
+        min_percent=min_percent,
+        source=cov_source,
+    )
+
+
+def _parse_vulture_gate(value: object, source: str) -> VultureGateConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'clean_code.vulture' must be an object")
+
+    unknown = sorted(set(value.keys()) - _VULTURE_GATE_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'clean_code.vulture' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    enabled = (
+        _require_bool_field(value["enabled"], "clean_code.vulture.enabled", source)
+        if "enabled" in value
+        else False
+    )
+
+    paths = (
+        _require_repo_relative_path_list(
+            value["paths"], "clean_code.vulture.paths", source
+        )
+        if "paths" in value
+        else DEFAULT_VULTURE_PATHS
+    )
+
+    if "min_confidence" in value:
+        min_confidence = value["min_confidence"]
+        if not _is_strict_int(min_confidence) or not (0 <= min_confidence <= 100):
+            raise PolicyError(
+                f"{source}: 'clean_code.vulture.min_confidence' must be an integer in [0, 100]"
+            )
+    else:
+        min_confidence = DEFAULT_VULTURE_MIN_CONFIDENCE
+
+    whitelist = (
+        _require_repo_relative_path(
+            value["whitelist"], "clean_code.vulture.whitelist", source
+        )
+        if value.get("whitelist") is not None
+        else None
+    )
+
+    return VultureGateConfig(
+        enabled=enabled,
+        paths=paths,
+        min_confidence=min_confidence,
+        whitelist=whitelist,
+    )
+
+
+def _parse_clean_code(value: object, source: str) -> CleanCodeConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'clean_code' must be an object")
+
+    unknown = sorted(set(value.keys()) - _CLEAN_CODE_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'clean_code' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    coverage = (
+        _parse_coverage_gate(value["coverage"], source)
+        if "coverage" in value
+        else CoverageGateConfig()
+    )
+    vulture = (
+        _parse_vulture_gate(value["vulture"], source)
+        if "vulture" in value
+        else VultureGateConfig()
+    )
+    return CleanCodeConfig(coverage=coverage, vulture=vulture)
+
+
 def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
     """Validate and convert a parsed JSON object into a Policy."""
     if not isinstance(data, dict):
@@ -383,6 +564,14 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
         tier1_max_lines = DEFAULT_TIER1_MAX_LINES
 
     media = _parse_media(data["media"], source) if "media" in data else MediaConfig()
+    clean_code = (
+        _parse_clean_code(data["clean_code"], source)
+        if "clean_code" in data
+        else CleanCodeConfig()
+    )
+    whitelist = clean_code.vulture.whitelist
+    if whitelist and all(normalize_path(p) != whitelist for p in protected_files):
+        protected_files = (*protected_files, whitelist)
 
     return Policy(
         schema_version=schema_version,
@@ -397,6 +586,7 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
         deny_extra=deny_extra,
         tier1_max_lines=tier1_max_lines,
         media=media,
+        clean_code=clean_code,
     )
 
 
