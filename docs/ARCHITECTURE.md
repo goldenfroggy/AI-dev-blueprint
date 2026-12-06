@@ -39,8 +39,8 @@ Consequences:
 ```mermaid
 flowchart LR
     subgraph Harnesses
-        AG["Antigravity"]
-        CC["Claude Code"]
+        AG["Antigravity / Claude Code"]
+        EX["Gemini CLI / Codex / Cursor / OpenCode"]
         OT["Harness without hooks"]
     end
     subgraph Engine["ai-guard (global install)"]
@@ -56,7 +56,7 @@ flowchart LR
         WF[".github/workflows/ai-guard.yml"]
     end
     AG -- "hook JSON" --> AD
-    CC -- "hook JSON" --> AD
+    EX -- "hook JSON / plugin" --> AD
     AD -- "canonical event" --> CORE
     CORE --> ST
     CORE -- reads --> CFG
@@ -108,7 +108,11 @@ ai-dev-blueprint/
 │   │       ├── base.py
 │   │       ├── generic.py
 │   │       ├── claude.py
-│   │       └── antigravity.py
+│   │       ├── antigravity.py
+│   │       ├── gemini_cli.py
+│   │       ├── codex.py
+│   │       ├── cursor.py
+│   │       └── opencode.py
 │   └── tests/                      # unittest + fixtures/<harness>/*.json
 ├── copier.yml
 └── template/                       # See specs/template.md
@@ -122,7 +126,7 @@ ai-dev-blueprint/
 | Guardrails and lock | Added-line scanner, protected files, hooksPath, OS lock | [guardrails-lock.md](specs/guardrails-lock.md) |
 | Verify and attestation | Fingerprint, stack checks, REPORT.md, pre-commit pipeline | [verify-attestation.md](specs/verify-attestation.md) |
 | Task workflow | Phases, spec format, scope gate, review bundle and verdict, isolated `--worktree` execution | [task-workflow.md](specs/task-workflow.md), [task-worktree.md](specs/task-worktree.md) |
-| Adapters | Canonical events, rules, hook entry, generated files, drift, doctor | [adapters.md](specs/adapters.md) |
+| Adapters | Canonical events, rules, hook entry, generated files, drift, doctor | [adapters.md](specs/adapters.md), [adapters-extended.md](specs/adapters-extended.md) |
 | Template | Copier questions, rendered files, Python / TypeScript / Media presets | [template.md](specs/template.md) |
 | TypeScript stack | `npm` preset, Biome/tsc/dependency-cruiser/Vitest checks, Playwright opt-in, multi-stack layout | [stack-typescript.md](specs/stack-typescript.md) |
 | Media stack | `verify --runtime` (`ffprobe` metadata/constraints + `ffmpeg` null decode), `## Media evidence` in `REPORT.md`, local `doctor` FFmpeg checks | [stack-media.md](specs/stack-media.md) |

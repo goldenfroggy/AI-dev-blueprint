@@ -15,7 +15,7 @@ touch:
 
 **In scope:** The `ai-guard ci` command; the project workflow template (GitHub Actions); the blueprint's own `engine-ci` workflow; branch protection guidance.
 
-**Out of scope:** GitLab and other CI providers; private-repo authentication (open item 4).
+**Out of scope:** GitLab and other CI providers; private-repo authentication (blueprint repo is public as of S5.0).
 
 ## 2. Data contracts
 
@@ -52,6 +52,19 @@ jobs:
 {%- if 'python' in stacks %}
       - run: uv sync
 {%- endif %}
+{%- if 'typescript' in stacks %}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install TypeScript dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+{%- endif %}
       - name: Resolve base
         id: base
         shell: bash
@@ -78,7 +91,7 @@ Mark `ai-guard / ai-guard` as a required status check on `main`. This is a recom
 | Job | Matrix | Steps |
 | :--- | :--- | :--- |
 | `unit` | `windows-latest`, `ubuntu-latest` × Python 3.10, 3.13 | `env: PYTHONPATH: engine/src`; `python -m unittest discover -s engine/tests -t engine` (owned by engine-cli spec) |
-| `smoke` | `windows-latest`, `ubuntu-latest` | Install uv; `uv tool install -e ./engine`; `uv tool install copier`; `copier copy --trust --defaults --vcs-ref HEAD --data project_name=smoke . <tmp>/smoke`; in `smoke`: `ai-guard verify`, assert protected files are read-only, configure local `git config user.name` and `git config user.email`, and run a negative case (`# noqa` commit must fail specifically on `[noqa]`) |
+| `smoke` | `windows-latest`, `ubuntu-latest` × `preset: [python, typescript, multi]` | Install uv and Node 22; `uv tool install -e ./engine`; `uv tool install copier`; for each preset render via `copier copy --trust --defaults --vcs-ref HEAD --data-file <answers> . <tmp>/smoke-<preset>`; verify `core.hooksPath=.githooks`, `ai-guard doctor`, `ai-guard doctor --ci`, `ai-guard verify` (`REPORT.md` + `.copier-answers.yml`), read-only protected files, clean `ai-guard ci`, and negative pre-commit + `--no-verify` CI guardrail checks (`[noqa]`, `[ts-ignore]`, `[biome-ignore]`, `[js-skip-only]`) with `fix:` hints |
 
 `ubuntu-latest` stands in for real Linux machines and WSL. WSL-specific behavior (drvfs `/mnt/*`) is tested manually in S5.
 
@@ -87,7 +100,7 @@ Mark `ai-guard / ai-guard` as a required status check on `main`. This is a recom
 - Shallow clone → `fetch-depth: 0` is required for `REF...HEAD`.
 - First push of a new branch (`before` = zeros) → empty-tree base, so `ai-guard ci` uses two-dot `REF..HEAD` and scans the whole tree.
 - A force-push where `before` no longer exists → `check --range` fails with exit 3 `base not found`. Accepted; rerun on a PR.
-- The blueprint repo is private → installing the engine fails; documented as open item 4.
+- The blueprint repo is private → installing the engine fails; resolved in S5.0 by publishing the blueprint repo publicly; private forks remain out of scope.
 
 ## 4. File Touch Map
 
