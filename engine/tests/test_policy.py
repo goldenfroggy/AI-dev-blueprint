@@ -9,15 +9,22 @@ import unittest
 from pathlib import Path
 
 from ai_guard.core.policy import (
+    DEFAULT_COVERAGE_MIN_PERCENT,
+    DEFAULT_COVERAGE_SOURCE,
     DEFAULT_MEDIA_PATHS,
     DEFAULT_SOURCE_DIRS,
     DEFAULT_TIER1_MAX_LINES,
+    DEFAULT_VULTURE_MIN_CONFIDENCE,
+    DEFAULT_VULTURE_PATHS,
     POLICY_FILENAME,
     SUPPORTED_SCHEMAS,
     AllowRule,
+    CleanCodeConfig,
+    CoverageGateConfig,
     MediaConfig,
     Policy,
     PolicyError,
+    VultureGateConfig,
     load_policy,
     parse_policy,
 )
@@ -364,6 +371,115 @@ class ParsePolicyTests(unittest.TestCase):
         with self.assertRaises(PolicyError) as ctx:
             parse_policy({**_minimal_payload(), "harnesses": ["unknown_harness"]})
         self.assertIn("unknown_harness", str(ctx.exception))
+
+    def test_parses_optional_clean_code_config_and_protects_whitelist(self) -> None:
+        default_policy = parse_policy(_minimal_payload())
+        self.assertEqual(default_policy.clean_code, CleanCodeConfig())
+        self.assertFalse(default_policy.clean_code.coverage.enabled)
+        self.assertEqual(
+            default_policy.clean_code.coverage.min_percent,
+            DEFAULT_COVERAGE_MIN_PERCENT,
+        )
+        self.assertEqual(
+            default_policy.clean_code.coverage.source,
+            DEFAULT_COVERAGE_SOURCE,
+        )
+        self.assertFalse(default_policy.clean_code.vulture.enabled)
+        self.assertEqual(
+            default_policy.clean_code.vulture.paths,
+            DEFAULT_VULTURE_PATHS,
+        )
+        self.assertEqual(
+            default_policy.clean_code.vulture.min_confidence,
+            DEFAULT_VULTURE_MIN_CONFIDENCE,
+        )
+        self.assertIsNone(default_policy.clean_code.vulture.whitelist)
+
+        empty_cc = parse_policy({**_minimal_payload(), "clean_code": {}})
+        self.assertEqual(empty_cc.clean_code, CleanCodeConfig())
+
+        full_raw = {
+            **_minimal_payload(),
+            "clean_code": {
+                "coverage": {
+                    "enabled": True,
+                    "min_percent": 85.5,
+                    "source": [r"src\pkg", "src/other"],
+                },
+                "vulture": {
+                    "enabled": True,
+                    "paths": [r"src\pkg"],
+                    "min_confidence": 90,
+                    "whitelist": r"tools\vulture_whitelist.py",
+                },
+            },
+        }
+        full_policy = parse_policy(full_raw)
+        self.assertEqual(
+            full_policy.clean_code,
+            CleanCodeConfig(
+                coverage=CoverageGateConfig(
+                    enabled=True,
+                    min_percent=85.5,
+                    source=("src/pkg", "src/other"),
+                ),
+                vulture=VultureGateConfig(
+                    enabled=True,
+                    paths=("src/pkg",),
+                    min_confidence=90,
+                    whitelist="tools/vulture_whitelist.py",
+                ),
+            ),
+        )
+        self.assertIn("tools/vulture_whitelist.py", full_policy.protected_files)
+
+        dedup_raw = {
+            **_minimal_payload(),
+            "protected_files": ["pyproject.toml", "vulture.whitelist"],
+            "clean_code": {"vulture": {"whitelist": "vulture.whitelist"}},
+        }
+        dedup_policy = parse_policy(dedup_raw)
+        self.assertEqual(dedup_policy.protected_files.count("vulture.whitelist"), 1)
+
+    def test_rejects_invalid_clean_code_config(self) -> None:
+        bad_cases: list[tuple[object, str]] = [
+            ("not-a-dict", "clean_code"),
+            ({"unknown": {}}, "unknown"),
+            ({"coverage": "bad"}, "clean_code.coverage"),
+            ({"coverage": {"extra": 1}}, "extra"),
+            ({"coverage": {"enabled": "yes"}}, "clean_code.coverage.enabled"),
+            ({"coverage": {"min_percent": True}}, "clean_code.coverage.min_percent"),
+            ({"coverage": {"min_percent": 0}}, "clean_code.coverage.min_percent"),
+            ({"coverage": {"min_percent": -5}}, "clean_code.coverage.min_percent"),
+            ({"coverage": {"min_percent": 100.1}}, "clean_code.coverage.min_percent"),
+            ({"coverage": {"min_percent": float("nan")}}, "clean_code.coverage.min_percent"),
+            ({"coverage": {"min_percent": float("inf")}}, "clean_code.coverage.min_percent"),
+            ({"coverage": {"source": []}}, "clean_code.coverage.source"),
+            ({"coverage": {"source": [""]}}, "clean_code.coverage.source"),
+            ({"coverage": {"source": ["/abs"]}}, "clean_code.coverage.source"),
+            ({"coverage": {"source": [r"C:\src"]}}, "clean_code.coverage.source"),
+            ({"coverage": {"source": ["../src"]}}, "clean_code.coverage.source"),
+            ({"coverage": {"source": ["./"]}}, "clean_code.coverage.source"),
+            ({"vulture": []}, "clean_code.vulture"),
+            ({"vulture": {"extra": 1}}, "extra"),
+            ({"vulture": {"enabled": 1}}, "clean_code.vulture.enabled"),
+            ({"vulture": {"paths": []}}, "clean_code.vulture.paths"),
+            ({"vulture": {"paths": ["/etc"]}}, "clean_code.vulture.paths"),
+            ({"vulture": {"paths": ["a/../.."]}}, "clean_code.vulture.paths"),
+            ({"vulture": {"min_confidence": True}}, "clean_code.vulture.min_confidence"),
+            ({"vulture": {"min_confidence": -1}}, "clean_code.vulture.min_confidence"),
+            ({"vulture": {"min_confidence": 101}}, "clean_code.vulture.min_confidence"),
+            ({"vulture": {"min_confidence": 80.5}}, "clean_code.vulture.min_confidence"),
+            ({"vulture": {"whitelist": ""}}, "clean_code.vulture.whitelist"),
+            ({"vulture": {"whitelist": "/tmp/wl.py"}}, "clean_code.vulture.whitelist"),
+            ({"vulture": {"whitelist": r"D:\wl.py"}}, "clean_code.vulture.whitelist"),
+            ({"vulture": {"whitelist": "../wl.py"}}, "clean_code.vulture.whitelist"),
+        ]
+        for bad_cc, expected_field in bad_cases:
+            with self.subTest(clean_code=bad_cc):
+                with self.assertRaises(PolicyError) as ctx:
+                    parse_policy({**_minimal_payload(), "clean_code": bad_cc})
+                self.assertIn(expected_field, str(ctx.exception))
 
 
 class LoadPolicyTests(unittest.TestCase):

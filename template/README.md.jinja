@@ -58,6 +58,12 @@ Deterministic AI-assisted development workspace guarded by `ai-guard`.
 - **Tier 2 (spec task):** write and approve `docs/specs/<feature>.md` → `ai-guard task start docs/specs/<feature>.md` → TDD + `ai-guard verify` → `ai-guard task review` → fresh reviewer writes `.verify/REVIEW.md` → human commits → `ai-guard task done`.
 - **Protected config updates:** `ai-guard unlock` → edit → `ai-guard verify` → `git commit` → `ai-guard lock`.
 - **Template updates:** `ai-guard unlock` → `copier update` → `ai-guard verify` → `git commit` → `ai-guard lock`.
+{%- if 'python' in stacks and enable_clean_code_gates %}
+
+## Clean-code gates
+
+`pytest --cov` (`>= 80%`) and `vulture` (`--min-confidence 80`) are enabled in `.blueprint.json`. A human can run `ai-guard unlock` to adjust thresholds in `.blueprint.json` or configure `clean_code.vulture.whitelist` (automatically protected when set), then commit and run `ai-guard lock`.
+{%- endif %}
 
 ## GitHub branch protection
 

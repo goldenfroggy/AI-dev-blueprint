@@ -80,6 +80,11 @@ _CATEGORY_HINTS: dict[str, str] = {
         "Remove the skip/xfail/only marker and fix the test or implementation "
         "so the full suite runs."
     ),
+    "coverage-bypass": (
+        "Remove '# pragma: no cover' and cover the branch with tests "
+        "(or ask a human to add a guardrail_allow entry in .blueprint.json "
+        "or [tool.coverage.report] exclude_lines in pyproject.toml)."
+    ),
 }
 
 
@@ -99,6 +104,7 @@ PATTERNS: tuple[PatternRule, ...] = (
     ),
     PatternRule("unittest-skip", re.compile(r"unittest\.skip"), "test-weakening"),
     PatternRule("js-skip-only", re.compile(r"\.(skip|only)\("), "test-weakening"),
+    PatternRule("pragma-no-cover", re.compile(r"#\s*pragma:\s*no\s+cover\b"), "coverage-bypass"),
 )
 
 PATTERN_IDS: frozenset[str] = frozenset(pattern.id for pattern in PATTERNS)
@@ -418,7 +424,12 @@ def get_protected_patterns(
     """Return deduplicated normalized protected patterns from policy and adapters."""
     ordered: list[str] = []
     seen: set[str] = set()
-    for raw in (*policy.protected_files, *extra_protected, POLICY_FILENAME):
+    implicit: tuple[str, ...] = (
+        (POLICY_FILENAME, policy.clean_code.vulture.whitelist)
+        if policy.clean_code.vulture.whitelist
+        else (POLICY_FILENAME,)
+    )
+    for raw in (*policy.protected_files, *extra_protected, *implicit):
         norm = normalize_path(raw)
         if norm and norm not in seen:
             ordered.append(norm)

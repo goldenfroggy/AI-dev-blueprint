@@ -205,6 +205,64 @@ class CiTests(unittest.TestCase):
             self.assertFalse(stack_fail.passed)
             self.assertIn("pytest", format_ci_result(stack_fail))
 
+    def test_ci_wires_clean_code_gates_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / ".blueprint.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "engine": ">=0.1,<0.2",
+                        "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+                        "stacks": ["python"],
+                        "harnesses": [],
+                        "protected_files": [".blueprint.json", "pyproject.toml"],
+                        "clean_code": {
+                            "coverage": {"enabled": True, "min_percent": 90, "source": ["src"]},
+                            "vulture": {"enabled": True, "paths": ["src"], "min_confidence": 85},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy = load_policy(root)
+            ran: list[list[str]] = []
+
+            def pass_runner(argv: object, _c: Path) -> tuple[int, str]:
+                ran.append(list(argv))  # type: ignore[arg-type]
+                return 0, "ok"
+
+            ok_res = run_ci(
+                root,
+                policy,
+                base="main",
+                range_checker=lambda _r, _p, _dr: (),
+                runner=pass_runner,
+            )
+            self.assertTrue(ok_res.passed)
+            self.assertEqual(
+                [r.name for r in ok_res.stack_result.results],
+                ["ruff-lint", "ruff-format", "import-linter", "pyright", "pytest-cov", "vulture"],
+            )
+            self.assertIn("--cov-fail-under=90", ran[4])
+
+            fail_vul = run_ci(
+                root,
+                policy,
+                base="main",
+                range_checker=lambda _r, _p, _dr: (),
+                runner=lambda argv, _c: (
+                    (1, "src/a.py:1: unused function 'dead'")
+                    if "vulture" in list(argv)
+                    else (0, "ok")
+                ),
+            )
+            self.assertFalse(fail_vul.passed)
+            formatted = format_ci_result(fail_vul)
+            self.assertIn("check failed: vulture", formatted)
+            self.assertIn("fix:", formatted)
+
 
 if __name__ == "__main__":
     unittest.main()

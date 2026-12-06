@@ -17,6 +17,10 @@ dev = [
   "pyright",
   "pytest",
   "import-linter",
+{% if enable_clean_code_gates -%}
+  "pytest-cov",
+  "vulture",
+{% endif -%}
 ]
 
 [tool.ruff]

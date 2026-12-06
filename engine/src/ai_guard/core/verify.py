@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from ai_guard.core.guardrails import (
     format_findings,
     has_blocking_findings,
 )
-from ai_guard.core.policy import MediaConfig, Policy
+from ai_guard.core.policy import CleanCodeConfig, MediaConfig, Policy
 from ai_guard.core.review import check_review_gate
 from ai_guard.core.spec_gate import run_task_gate
 from ai_guard.core.state import TaskState, load_state
@@ -36,6 +37,15 @@ _STACK_FIX_HINTS: dict[str, str] = {
     "import-linter": "Fix the layer import violation so modules respect the contracts in .importlinter.",
     "pyright": "Fix the type errors at the reported file and line numbers.",
     "pytest": "Fix the failing implementation or test assertions so 'uv run pytest -q' passes.",
+    "pytest-cov": (
+        "Fix failing tests or add tests for uncovered lines to meet clean_code.coverage.min_percent "
+        "(if '--cov' is unrecognized, add 'pytest-cov' to [dependency-groups] dev and run 'uv sync')."
+    ),
+    "vulture": (
+        "Remove the dead code reported above, or ask a human to unlock and add legitimate dynamic "
+        "entrypoints to clean_code.vulture.whitelist (if 'vulture' is missing, add 'vulture' to "
+        "[dependency-groups] dev and run 'uv sync')."
+    ),
     "biome-check": (
         "Fix the lint/formatting violations reported above (or run 'npm exec --no -- biome check --write .'); "
         "if dependencies are missing, run 'npm install'."
@@ -46,6 +56,15 @@ _STACK_FIX_HINTS: dict[str, str] = {
     "media-probe": "Render valid media output into .verify/media/ (or check media constraints in .blueprint.json) and re-run 'ai-guard verify --runtime'.",
     "media-decode": "Fix the corrupt stream or encoding pipeline reported by ffmpeg above and re-run 'ai-guard verify --runtime'.",
 }
+
+_PYTEST_COV_MISSING_HINT = (
+    "Install pytest-cov: run 'ai-guard unlock', add 'pytest-cov' to "
+    "[dependency-groups] dev in pyproject.toml, run 'uv sync', commit, and run 'ai-guard lock'."
+)
+_VULTURE_MISSING_HINT = (
+    "Install vulture: run 'ai-guard unlock', add 'vulture' to "
+    "[dependency-groups] dev in pyproject.toml, run 'uv sync', commit, and run 'ai-guard lock'."
+)
 
 CommandRunner = Callable[[Sequence[str], Path], tuple[int, str]]
 TaskGateFn = Callable[[Path, Policy, TaskState], Sequence[Finding]]
@@ -141,7 +160,12 @@ def _tool_missing_error(tool: str) -> ToolMissingError:
     return ToolMissingError(f"Required tool {tool!r} not found on PATH")
 
 
-def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
+def _run_subprocess(
+    argv: Sequence[str],
+    cwd: Path,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[int, str]:
     cmd = list(argv)
     tool = cmd[0] if cmd else "<command>"
     if cmd:
@@ -149,10 +173,12 @@ def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
         if resolved is None:
             raise _tool_missing_error(tool)
         cmd[0] = resolved
+    env = {**os.environ, **extra_env} if extra_env else None
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -165,6 +191,10 @@ def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
     except OSError as exc:
         raise ToolMissingError(f"Failed to execute {tool!r}: {exc}") from exc
     return proc.returncode, proc.stdout
+
+
+def _default_runner(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
+    return _run_subprocess(argv, cwd)
 
 
 def _tail_lines(output: str, limit: int = _OUTPUT_TAIL_LINES) -> tuple[str, ...]:
@@ -181,6 +211,7 @@ def run_stack_checks(
     fast_only: bool = False,
     include_runtime: bool = False,
     media_config: MediaConfig | None = None,
+    clean_code_config: CleanCodeConfig | None = None,
     runner: CommandRunner | None = None,
 ) -> StackRunResult:
     """Run stack checks sequentially, stopping at the first failure."""
@@ -188,6 +219,7 @@ def run_stack_checks(
         stacks,
         fast_only=fast_only,
         include_runtime=include_runtime,
+        clean_code=clean_code_config,
     )
     exec_fn = _default_runner if runner is None else runner
     active_media_config = MediaConfig() if media_config is None else media_config
@@ -208,6 +240,14 @@ def run_stack_checks(
                 active_media_config,
                 exec_fn,
                 probed=media_evidence,
+            )
+        elif check.name == "pytest-cov" and runner is None:
+            (repo_root / ".verify").mkdir(parents=True, exist_ok=True)
+            cov_file = str((repo_root / ".verify" / ".coverage").resolve())
+            returncode, output = _run_subprocess(
+                check.argv,
+                repo_root,
+                extra_env={"COVERAGE_FILE": cov_file},
             )
         else:
             returncode, output = exec_fn(check.argv, repo_root)
@@ -435,6 +475,7 @@ def run_verify(
             fast_only=fast,
             include_runtime=runtime,
             media_config=policy.media,
+            clean_code_config=policy.clean_code,
             runner=runner,
         )
     except ToolMissingError:
@@ -487,11 +528,22 @@ def run_verify(
     )
 
 
+def _resolve_stack_fix_hint(failed: CheckRunResult) -> str | None:
+    joined_lower = "\n".join(failed.output_tail).lower()
+    if failed.name == "pytest-cov" and "unrecognized arguments: --cov" in joined_lower:
+        return _PYTEST_COV_MISSING_HINT
+    if failed.name == "vulture" and (
+        "failed to spawn" in joined_lower or "no such file" in joined_lower
+    ):
+        return _VULTURE_MISSING_HINT
+    return _STACK_FIX_HINTS.get(failed.name)
+
+
 def format_stack_failure(failed: CheckRunResult) -> str:
     """Format the failing stack check name, trailing output lines, and fix hint."""
     lines = [f"check failed: {failed.name} (exit {failed.returncode})"]
     lines.extend(failed.output_tail)
-    hint = _STACK_FIX_HINTS.get(failed.name)
+    hint = _resolve_stack_fix_hint(failed)
     if hint:
         lines.append(f"fix: {hint}")
     return "\n".join(lines)

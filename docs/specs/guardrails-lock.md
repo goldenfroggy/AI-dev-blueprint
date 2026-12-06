@@ -58,6 +58,7 @@ Engine-owned. Projects cannot remove patterns.
 | `pytest-skip` | `pytest\.mark\.(skip\|xfail)\|pytest\.(skip\|xfail)\(` | test-weakening |
 | `unittest-skip` | `unittest\.skip` | test-weakening |
 | `js-skip-only` | `\.(skip\|only)\(` | test-weakening |
+| `pragma-no-cover` | `#\s*pragma:\s*no\s+cover\b` | coverage-bypass |
 
 ### 2.4 Allow list
 
@@ -71,7 +72,7 @@ A matching finding is suppressed and printed as `allowed`. `.blueprint.json` is 
 
 ### 2.5 Protected set
 
-Protected set = expanded `protected_files` globs ∪ generated adapter files (from the adapters) ∪ `{".blueprint.json"}`.
+Protected set = expanded `protected_files` globs ∪ generated adapter files (from the adapters) ∪ `{".blueprint.json"}` (plus `clean_code.vulture.whitelist` when configured).
 
 Any added, modified or deleted protected path in the diff:
 

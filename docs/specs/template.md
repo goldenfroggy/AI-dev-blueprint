@@ -47,6 +47,10 @@ package_name:
   when: "{{ 'python' in stacks }}"
   default: "{{ project_name | lower | replace('-', '_') | replace(' ', '_') }}"
   validator: "{% if not package_name.isidentifier() %}package_name must be a valid Python identifier{% elif 'typescript' in stacks and package_name in ['core', 'infra', 'ui'] %}package_name cannot be 'core', 'infra', or 'ui' when typescript stack is enabled{% endif %}"
+enable_clean_code_gates:
+  type: bool
+  default: false
+  when: "{{ 'python' in stacks }}"
 enable_playwright:
   type: bool
   default: false
@@ -120,6 +124,7 @@ template/
 Windows: Git for Windows runs `.githooks/pre-commit` through its bundled `sh`. `ai-guard` must be on PATH (the uv tool bin directory).
 
 - When `'media' in stacks`, `.blueprint.json` emits `"media": {"paths": [".verify/media/**"]}` and `README.md` documents FFmpeg and `ai-guard verify --runtime`, with no additional stack source files rendered.
+- When `'python' in stacks and enable_clean_code_gates`, `.blueprint.json` emits `"clean_code"` enabling `coverage` (`min_percent: 80`) and `vulture` (`min_confidence: 80`), `pyproject.toml` appends `"pytest-cov"` and `"vulture"` to `[dependency-groups] dev`, `.gitignore` includes `.coverage` / `.coverage.*`, and `README.md` documents the clean-code gates.
 
 ### 2.3 `AGENTS.md` outline (< 120 lines, English)
 
@@ -150,7 +155,7 @@ Front-matter `status: DRAFT`, `tier: 2`, `touch:` (task-workflow §2.2), followe
 `pyproject.toml.jinja`:
 
 - `requires-python = ">=3.10"` and `hatchling` build backend (`[tool.hatch.build.targets.wheel] packages = ["src/{{ package_name }}"]`) so `uv sync` installs the package for `pytest`, `pyright`, and `import-linter`.
-- Dev dependency group: `ruff`, `pyright`, `pytest`, `import-linter` (optional: `hypothesis`).
+- Dev dependency group: `ruff`, `pyright`, `pytest`, `import-linter` (plus `"pytest-cov"` and `"vulture"` when `enable_clean_code_gates` is true; optional: `hypothesis`).
 - Ruff: `select = ["E", "F", "W", "I", "B", "UP", "BLE", "SIM"]` (`E722` + `BLE001` ban bare and blind `except`).
 - Pyright: `typeCheckingMode = "strict"`, `include = ["src", "tests"]`.
 - Pytest: `testpaths = ["tests"]`, `addopts = "-q --strict-markers"`.
