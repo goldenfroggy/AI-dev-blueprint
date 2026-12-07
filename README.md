@@ -107,7 +107,7 @@ flowchart LR
 
 - **Pin a specific template release:**
   ```sh
-  copier copy --trust --vcs-ref template-v0.1.5 https://github.com/goldenfroggy/AI-guard my-project
+  copier copy --trust --vcs-ref template-v0.1.6 https://github.com/goldenfroggy/AI-guard my-project
   ```
 - **Upgrade `ai-guard` patch releases (zero friction, no `copier update`):**
   ```sh
