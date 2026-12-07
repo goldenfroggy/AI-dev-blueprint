@@ -1,0 +1,15 @@
+{% for ns in [csharp_project_name ~ '.Core', csharp_project_name ~ '.Infra', csharp_project_name ~ '.Ui', 'Xunit'] | sort -%}
+using {{ ns }};
+{% endfor %}
+namespace {{ csharp_project_name }}.Tests;
+
+public class SmokeTests
+{
+    [Fact]
+    public void SmokeCheckPasses()
+    {
+        Assert.Equal("Hello, world!", Greeter.Greet("world"));
+        Assert.True(InfraMarker.IsReady);
+        Assert.True(UiMarker.IsReady);
+    }
+}

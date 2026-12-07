@@ -11,8 +11,8 @@ Deterministic AI-assisted development workspace guarded by `ai-guard`.
    ```
 
 {%- set step = 2 -%}
-{%- if 'python' in stacks or 'typescript' in stacks %}
-{{ step }}. Install project dependencies:
+{%- if 'python' in stacks or 'typescript' in stacks or 'csharp' in stacks %}
+{{ step }}. Install project dependencies{% if 'csharp' in stacks %} (requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) matching `global.json`){% endif %}:
 
    ```sh
 {%- if 'python' in stacks %}
@@ -20,6 +20,9 @@ Deterministic AI-assisted development workspace guarded by `ai-guard`.
 {%- endif %}
 {%- if 'typescript' in stacks %}
    npm install
+{%- endif %}
+{%- if 'csharp' in stacks %}
+   dotnet restore
 {%- endif %}
    ```
 {%- set step = step + 1 -%}
