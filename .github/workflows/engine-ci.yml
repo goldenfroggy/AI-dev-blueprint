@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        preset: [python, typescript, multi]
+        preset: [python, typescript, multi, csharp, multi-csharp]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +38,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: actions/setup-dotnet@v4
+        if: matrix.preset == 'csharp' || matrix.preset == 'multi-csharp'
+        with:
+          dotnet-version: "10.0.x"
       - name: Install engine and copier
         shell: bash
         run: |
@@ -68,6 +72,16 @@ jobs:
               PROTECTED_FILES="'pyproject.toml', '.importlinter', 'package.json', 'tsconfig.json', 'biome.json', '.dependency-cruiser.cjs', 'vitest.config.ts', '.copier-answers.yml'"
               EXPECTED_CHECKS=9
               ;;
+            csharp)
+              printf 'project_name: cs-demo\nstacks:\n  - csharp\n' > "$ANSWERS_FILE"
+              PROTECTED_FILES="'global.json', 'Directory.Build.props', 'Directory.Packages.props', '.editorconfig', 'CsDemo.slnx', 'src/CsDemo.Core/CsDemo.Core.csproj', 'src/CsDemo.Infra/CsDemo.Infra.csproj', 'src/CsDemo.Ui/CsDemo.Ui.csproj', 'tests/CsDemo.Tests/CsDemo.Tests.csproj', '.copier-answers.yml'"
+              EXPECTED_CHECKS=3
+              ;;
+            multi-csharp)
+              printf 'project_name: all-demo\nstacks:\n  - python\n  - typescript\n  - csharp\n' > "$ANSWERS_FILE"
+              PROTECTED_FILES="'pyproject.toml', '.importlinter', 'package.json', 'tsconfig.json', 'biome.json', '.dependency-cruiser.cjs', 'vitest.config.ts', 'global.json', 'Directory.Build.props', 'Directory.Packages.props', '.editorconfig', 'AllDemo.slnx', 'src/AllDemo.Core/AllDemo.Core.csproj', 'src/AllDemo.Infra/AllDemo.Infra.csproj', 'src/AllDemo.Ui/AllDemo.Ui.csproj', 'tests/AllDemo.Tests/AllDemo.Tests.csproj', '.copier-answers.yml'"
+              EXPECTED_CHECKS=12
+              ;;
             *)
               echo "Unknown preset: $PRESET" >&2
               exit 1
@@ -85,18 +99,43 @@ jobs:
             test ! -f .importlinter
             test ! -f tests/test_smoke.py
           fi
+          if [ "$PRESET" = "csharp" ]; then
+            test ! -f pyproject.toml
+            test ! -f .importlinter
+            test ! -f tests/test_smoke.py
+            test ! -f package.json
+            test ! -f tsconfig.json
+            test ! -f biome.json
+            test ! -f tests/smoke.test.ts
+          fi
 
           ai-guard doctor | tee "${RUNNER_TEMP}/doctor-${PRESET}.out"
           ai-guard doctor --ci | tee "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
-          if [ "$PRESET" = "python" ]; then
-            ! grep -F "node-modules:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
-          else
-            grep -F "[ok] node:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
-            grep -F "[ok] npm:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
-            grep -F "[ok] node-modules:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
-            grep -F "[ok] node:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
-            grep -F "[ok] npm:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
-          fi
+          case "$PRESET" in
+            typescript|multi|multi-csharp)
+              grep -F "[ok] node:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              grep -F "[ok] npm:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              grep -F "[ok] node-modules:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              grep -F "[ok] node:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+              grep -F "[ok] npm:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+              ;;
+            *)
+              ! grep -F "node-modules:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              ;;
+          esac
+          case "$PRESET" in
+            csharp|multi-csharp)
+              grep -F "[ok] dotnet:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              grep -F "[ok] dotnet-sdk:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              grep -F "[ok] dotnet-restore:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              grep -F "[ok] dotnet:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+              grep -F "[ok] dotnet-sdk:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+              ! grep -F "dotnet-restore:" "${RUNNER_TEMP}/doctor-ci-${PRESET}.out"
+              ;;
+            *)
+              ! grep -F "dotnet-sdk:" "${RUNNER_TEMP}/doctor-${PRESET}.out"
+              ;;
+          esac
 
           ai-guard verify
           test -f .verify/REPORT.md
@@ -104,6 +143,16 @@ jobs:
 
           if [ "$PRESET" = "multi" ]; then
             for chk in ruff-lint ruff-format import-linter pyright pytest biome-check depcruise tsc vitest; do
+              grep -F "$chk" .verify/REPORT.md
+            done
+          fi
+          if [ "$PRESET" = "csharp" ]; then
+            for chk in dotnet-format dotnet-build dotnet-test; do
+              grep -F "$chk" .verify/REPORT.md
+            done
+          fi
+          if [ "$PRESET" = "multi-csharp" ]; then
+            for chk in ruff-lint ruff-format import-linter pyright pytest biome-check depcruise tsc vitest dotnet-format dotnet-build dotnet-test; do
               grep -F "$chk" .verify/REPORT.md
             done
           fi
@@ -139,6 +188,21 @@ jobs:
               printf '\nit.only("blocked", () => {});\n' >> tests/smoke.test.ts
               git add src/multi_demo/__init__.py src/core/index.ts tests/smoke.test.ts
               EXPECTED_RULES="[noqa] [ts-ignore] [biome-ignore] [js-skip-only]"
+              ;;
+            csharp)
+              printf '\n#pragma warning disable CS0168\n[System.Diagnostics.CodeAnalysis.SuppressMessage("Style", "IDE0059")]\n' >> src/CsDemo.Core/Greeter.cs
+              printf '\n[Fact(Skip = "smoke")]\n' >> tests/CsDemo.Tests/SmokeTests.cs
+              git add src/CsDemo.Core/Greeter.cs tests/CsDemo.Tests/SmokeTests.cs
+              EXPECTED_RULES="[csharp-pragma-disable] [csharp-suppress-message] [csharp-test-skip]"
+              ;;
+            multi-csharp)
+              printf '\nx = 1  # noqa\n' >> src/all_demo/__init__.py
+              printf '\n// @ts-ignore\n// biome-ignore lint/suspicious/noExplicitAny: smoke\nexport const bad: any = 1;\n' >> src/core/index.ts
+              printf '\nit.only("blocked", () => {});\n' >> tests/smoke.test.ts
+              printf '\n#pragma warning disable CS0168\n[System.Diagnostics.CodeAnalysis.SuppressMessage("Style", "IDE0059")]\n' >> src/AllDemo.Core/Greeter.cs
+              printf '\n[Fact(Skip = "smoke")]\n' >> tests/AllDemo.Tests/SmokeTests.cs
+              git add src/all_demo/__init__.py src/core/index.ts tests/smoke.test.ts src/AllDemo.Core/Greeter.cs tests/AllDemo.Tests/SmokeTests.cs
+              EXPECTED_RULES="[noqa] [ts-ignore] [biome-ignore] [js-skip-only] [csharp-pragma-disable] [csharp-suppress-message] [csharp-test-skip]"
               ;;
           esac
 
