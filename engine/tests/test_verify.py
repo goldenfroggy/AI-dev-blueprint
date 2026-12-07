@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from ai_guard import __version__
 from ai_guard.core.fingerprint import compute_tree_fingerprint
 from ai_guard.core.guardrails import Finding
 from ai_guard.core.policy import (
@@ -30,7 +31,9 @@ from ai_guard.core.verify import (
     run_verify,
     write_report,
 )
+from ai_guard.core.version import satisfies
 from ai_guard.stacks import STACK_REGISTRY, get_stack_checks
+from ai_guard.stacks.csharp import CHECKS as CSHARP_CHECKS
 from ai_guard.stacks.media import CHECKS as MEDIA_CHECKS
 from ai_guard.stacks.python import CHECKS as PYTHON_CHECKS
 from ai_guard.stacks.typescript import CHECKS as TYPESCRIPT_CHECKS
@@ -173,6 +176,61 @@ class StackRegistryTests(unittest.TestCase):
                 self.assertIn(f"check failed: {name} (exit 1)", formatted)
                 self.assertIn("fix:", formatted)
 
+    def test_csharp_and_multistack_order_and_fast_filter(self) -> None:
+        self.assertIn("csharp", STACK_REGISTRY)
+        self.assertEqual(__version__, "0.1.5.dev0")
+        self.assertTrue(satisfies(__version__, ">=0.1.5,<0.2"))
+        self.assertFalse(satisfies("0.1.4", ">=0.1.5,<0.2"))
+
+        cs_checks = get_stack_checks(["csharp"])
+        self.assertEqual(
+            [c.name for c in cs_checks],
+            ["dotnet-format", "dotnet-build", "dotnet-test"],
+        )
+        self.assertEqual(list(cs_checks), CSHARP_CHECKS)
+        self.assertEqual(
+            [c.argv for c in cs_checks],
+            [
+                ["dotnet", "format", "--verify-no-changes", "--no-restore"],
+                ["dotnet", "build", "--no-restore", "-warnaserror"],
+                ["dotnet", "test", "--no-build"],
+            ],
+        )
+
+        cs_fast = get_stack_checks(["csharp"], fast_only=True)
+        self.assertEqual([c.name for c in cs_fast], ["dotnet-format"])
+
+        multi_checks = get_stack_checks(["python", "typescript", "csharp"])
+        self.assertEqual(
+            [c.name for c in multi_checks],
+            [
+                "ruff-lint",
+                "ruff-format",
+                "import-linter",
+                "pyright",
+                "pytest",
+                "biome-check",
+                "depcruise",
+                "tsc",
+                "vitest",
+                "dotnet-format",
+                "dotnet-build",
+                "dotnet-test",
+            ],
+        )
+        multi_fast = get_stack_checks(["python", "typescript", "csharp"], fast_only=True)
+        self.assertEqual(
+            [c.name for c in multi_fast],
+            [
+                "ruff-lint",
+                "ruff-format",
+                "import-linter",
+                "biome-check",
+                "depcruise",
+                "dotnet-format",
+            ],
+        )
+
 
 class StackRunnerTests(unittest.TestCase):
     def test_stops_at_first_failure_and_keeps_last_40_lines(self) -> None:
@@ -247,6 +305,59 @@ class StackRunnerTests(unittest.TestCase):
                 entry = CheckRunResult(
                     name=name,
                     argv=("npm", "exec", "--no", "--", name),
+                    returncode=1,
+                    seconds=0.1,
+                    output_tail=("error detail",),
+                )
+                formatted = format_stack_failure(entry)
+                self.assertIn(f"check failed: {name} (exit 1)", formatted)
+                self.assertIn("fix:", formatted)
+
+    def test_default_runner_resolves_dotnet_via_which_without_shell(self) -> None:
+        resolved_dotnet = r"C:\Program Files\dotnet\dotnet.exe"
+        completed = mock.Mock(returncode=0, stdout="ok\n")
+        with (
+            mock.patch("shutil.which", return_value=resolved_dotnet) as which_mock,
+            mock.patch("subprocess.run", return_value=completed) as run_mock,
+        ):
+            res = run_stack_checks(Path("."), ["csharp"], fast_only=True)
+
+        self.assertTrue(res.passed)
+        which_mock.assert_called_with("dotnet")
+        self.assertEqual(run_mock.call_count, 1)
+        first_call_args, first_call_kwargs = run_mock.call_args_list[0]
+        self.assertEqual(
+            first_call_args[0],
+            [resolved_dotnet, "format", "--verify-no-changes", "--no-restore"],
+        )
+        self.assertNotIn("shell", first_call_kwargs)
+
+    def test_missing_dotnet_raises_tool_missing_error(self) -> None:
+        with (
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("subprocess.run") as run_mock,
+        ):
+            with self.assertRaises(ToolMissingError) as ctx:
+                run_stack_checks(Path("."), ["csharp"])
+        self.assertIn("dotnet", str(ctx.exception))
+        self.assertIn(".NET 10 SDK", str(ctx.exception))
+        run_mock.assert_not_called()
+
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/dotnet"),
+            mock.patch("subprocess.run", side_effect=FileNotFoundError("dotnet")),
+        ):
+            with self.assertRaises(ToolMissingError) as ctx_fnf:
+                run_stack_checks(Path("."), ["csharp"])
+        self.assertIn("dotnet", str(ctx_fnf.exception))
+        self.assertIn(".NET 10 SDK", str(ctx_fnf.exception))
+
+    def test_csharp_stack_failure_fix_hints(self) -> None:
+        for name in ("dotnet-format", "dotnet-build", "dotnet-test"):
+            with self.subTest(check=name):
+                entry = CheckRunResult(
+                    name=name,
+                    argv=("dotnet", name),
                     returncode=1,
                     seconds=0.1,
                     output_tail=("error detail",),

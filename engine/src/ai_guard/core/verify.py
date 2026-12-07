@@ -53,6 +53,9 @@ _STACK_FIX_HINTS: dict[str, str] = {
     "depcruise": "Fix the layer or circular dependency violation so imports respect .dependency-cruiser.cjs.",
     "tsc": "Fix the TypeScript compiler errors at the reported file and line numbers (or run 'npm exec --no -- tsc --noEmit').",
     "vitest": "Fix the failing implementation or test assertions so 'npm exec --no -- vitest run' passes.",
+    "dotnet-format": "Fix formatting or analyzer style violations (or run 'dotnet format'); if restore assets are missing, run 'dotnet restore'.",
+    "dotnet-build": "Fix the C# compiler or analyzer errors reported above (or run 'dotnet build --no-restore -warnaserror'); if restore assets are missing, run 'dotnet restore'.",
+    "dotnet-test": "Fix the failing implementation or test assertions so 'dotnet test --no-build' passes.",
     "media-probe": "Render valid media output into .verify/media/ (or check media constraints in .blueprint.json) and re-run 'ai-guard verify --runtime'.",
     "media-decode": "Fix the corrupt stream or encoding pipeline reported by ffmpeg above and re-run 'ai-guard verify --runtime'.",
 }
@@ -148,6 +151,10 @@ def _tool_missing_error(tool: str) -> ToolMissingError:
     if tool == "npm":
         return ToolMissingError(
             "npm not found on PATH; install Node.js 20+ LTS (https://nodejs.org/) to run TypeScript stack checks"
+        )
+    if tool == "dotnet":
+        return ToolMissingError(
+            "dotnet not found on PATH; install .NET 10 SDK (https://dotnet.microsoft.com/download/dotnet/10.0) to run C# stack checks"
         )
     if tool == "ffprobe":
         return ToolMissingError(

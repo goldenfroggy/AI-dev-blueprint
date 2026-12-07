@@ -105,6 +105,39 @@ PATTERNS: tuple[PatternRule, ...] = (
     PatternRule("unittest-skip", re.compile(r"unittest\.skip"), "test-weakening"),
     PatternRule("js-skip-only", re.compile(r"\.(skip|only)\("), "test-weakening"),
     PatternRule("pragma-no-cover", re.compile(r"#\s*pragma:\s*no\s+cover\b"), "coverage-bypass"),
+    PatternRule(
+        "csharp-pragma-disable",
+        re.compile(r"#\s*pragma\s+warning\s+disable\b"),
+        "lint-bypass",
+    ),
+    PatternRule(
+        "csharp-suppress-message",
+        re.compile(r"\[\s*(?:assembly\s*:\s*)?(?:[\w.]+\.)?SuppressMessage(?:Attribute)?\s*\("),
+        "lint-bypass",
+    ),
+    PatternRule(
+        "csharp-nullable-disable",
+        re.compile(r"#\s*nullable\s+disable\b"),
+        "lint-bypass",
+    ),
+    PatternRule(
+        "csharp-resharper-disable",
+        re.compile(r"//\s*ReSharper\s+disable\b"),
+        "lint-bypass",
+    ),
+    PatternRule("csharp-nowarn", re.compile(r"<NoWarn\b"), "lint-bypass"),
+    PatternRule(
+        "csharp-test-skip",
+        re.compile(
+            r'\[\s*(?:[\w.]+\.)?(?:Fact|Theory|SkippableFact|SkippableTheory|Test|TestCase|TestMethod|DataTestMethod)\s*\([^]]*\bSkip\s*=|^\s*Skip\s*=\s*"'
+        ),
+        "test-weakening",
+    ),
+    PatternRule(
+        "csharp-test-ignore",
+        re.compile(r"\[\s*(?:[^]\n]*,\s*)?(?:[\w.]+\.)?Ignore(?:Attribute)?\s*(?:\(|\]|,)"),
+        "test-weakening",
+    ),
 )
 
 PATTERN_IDS: frozenset[str] = frozenset(pattern.id for pattern in PATTERNS)

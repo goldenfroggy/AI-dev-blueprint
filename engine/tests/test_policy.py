@@ -280,6 +280,25 @@ class ParsePolicyTests(unittest.TestCase):
         self.assertEqual(media_only.stacks, ("media",))
         self.assertEqual(media_only.media, MediaConfig())
 
+        csharp_only = parse_policy({**_minimal_payload(), "stacks": ["csharp"]})
+        self.assertEqual(csharp_only.stacks, ("csharp",))
+
+        multi_csharp = parse_policy(
+            {
+                **_minimal_payload(),
+                "stacks": ["python", "typescript", "csharp"],
+                "guardrail_allow": [
+                    {
+                        "path": "src/Demo.Core/**",
+                        "pattern": "csharp-pragma-disable",
+                        "reason": "interop",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(multi_csharp.stacks, ("python", "typescript", "csharp"))
+        self.assertEqual(multi_csharp.guardrail_allow[0].pattern, "csharp-pragma-disable")
+
         with self.assertRaises(PolicyError) as ctx:
             parse_policy({**_minimal_payload(), "stacks": ["rust"]})
         self.assertIn("rust", str(ctx.exception))
