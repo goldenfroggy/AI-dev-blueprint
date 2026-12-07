@@ -9,6 +9,8 @@ _tasks:
     when: "{{ _copier_operation == 'copy' and 'python' in stacks }}"
   - command: "npm install"
     when: "{{ _copier_operation == 'copy' and 'typescript' in stacks }}"
+  - command: "dotnet restore"
+    when: "{{ _copier_operation == 'copy' and 'csharp' in stacks }}"
   - command: "ai-guard adapters sync"
     when: "{{ _copier_operation == 'copy' }}"
   - command: "ai-guard lock"
@@ -19,7 +21,7 @@ project_name:
 stacks:
   type: str
   multiselect: true
-  choices: [python, typescript, media]
+  choices: [python, typescript, csharp, media]
   default: [python]
 package_name:
   type: str
@@ -34,6 +36,11 @@ enable_playwright:
   type: bool
   default: false
   when: "{{ 'typescript' in stacks }}"
+csharp_project_name:
+  type: str
+  when: "{{ 'csharp' in stacks }}"
+  default: "{%- set parts = project_name.replace('-', ' ').replace('_', ' ').split() -%}{%- for p in parts -%}{{ p[0] | upper }}{{ p[1:] }}{%- endfor -%}"
+  validator: "{% if not (csharp_project_name.isidentifier() and csharp_project_name.isascii()) %}csharp_project_name must be a valid ASCII C# identifier{% endif %}"
 harnesses:
   type: str
   multiselect: true

@@ -28,6 +28,19 @@ jobs:
             npm install
           fi
 {%- endif %}
+{%- if 'csharp' in stacks %}
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Restore C# dependencies
+        shell: bash
+        run: |
+          if find src tests -name packages.lock.json -print -quit 2>/dev/null | grep -q .; then
+            dotnet restore --locked-mode
+          else
+            dotnet restore
+          fi
+{%- endif %}
       - name: Resolve base
         id: base
         shell: bash

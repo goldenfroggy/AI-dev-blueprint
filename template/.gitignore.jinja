@@ -19,3 +19,11 @@ dist/
 coverage/
 *.tsbuildinfo
 {%- endif %}
+{%- if 'csharp' in stacks %}
+bin/
+obj/
+TestResults/
+*.user
+*.suo
+.vs/
+{%- endif %}

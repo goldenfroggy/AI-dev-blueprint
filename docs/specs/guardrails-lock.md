@@ -52,13 +52,20 @@ Engine-owned. Projects cannot remove patterns.
 | `type-ignore` | `#\s*type:\s*ignore` | lint-bypass |
 | `pyright-ignore` | `#\s*pyright:\s*ignore` | lint-bypass |
 | `eslint-disable` | `eslint-disable` | lint-bypass |
-| `ts-ignore` | `@ts-(ignore\|expect-error)` | lint-bypass |
+| `ts-ignore` | `@ts-(ignore\|expect-error\|nocheck)` | lint-bypass |
 | `biome-ignore` | `biome-ignore` | lint-bypass |
 | `todo-hack` | `\b(TODO\|HACK):` | marker |
 | `pytest-skip` | `pytest\.mark\.(skip\|xfail)\|pytest\.(skip\|xfail)\(` | test-weakening |
 | `unittest-skip` | `unittest\.skip` | test-weakening |
 | `js-skip-only` | `\.(skip\|only)\(` | test-weakening |
 | `pragma-no-cover` | `#\s*pragma:\s*no\s+cover\b` | coverage-bypass |
+| `csharp-pragma-disable` | `#\s*pragma\s+warning\s+disable\b` | lint-bypass |
+| `csharp-suppress-message` | `\[\s*(?:assembly\s*:\s*)?(?:[\w.]+\.)?SuppressMessage(?:Attribute)?\s*\(` | lint-bypass |
+| `csharp-nullable-disable` | `#\s*nullable\s+disable\b` | lint-bypass |
+| `csharp-resharper-disable` | `//\s*ReSharper\s+disable\b` | lint-bypass |
+| `csharp-nowarn` | `<NoWarn\b` | lint-bypass |
+| `csharp-test-skip` | `\[\s*(?:[\w.]+\.)?(?:Fact\|Theory\|SkippableFact\|SkippableTheory\|Test\|TestCase\|TestMethod\|DataTestMethod)\s*\([^]]*\bSkip\s*=\|^\s*Skip\s*=\s*"` | test-weakening |
+| `csharp-test-ignore` | `\[\s*(?:[^]\n]*,\s*)?(?:[\w.]+\.)?Ignore(?:Attribute)?\s*(?:\(\|\]\|,)` | test-weakening |
 
 ### 2.4 Allow list
 

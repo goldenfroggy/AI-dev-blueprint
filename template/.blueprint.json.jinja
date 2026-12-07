@@ -1,5 +1,6 @@
 {%- set parts = engine_series.split('.') -%}
 {%- set next_minor = parts[0] ~ '.' ~ ((parts[1] | int) + 1) -%}
+{%- set min_engine = '0.1.5' if ('csharp' in stacks and engine_series == '0.1') else engine_series -%}
 {%- set protected = [".githooks/*", ".blueprint.json", ".copier-answers.yml", ".gitattributes", ".gitignore", "AGENTS.md", "docs/prompts/*", ".github/workflows/*"] -%}
 {%- if 'python' in stacks -%}
   {%- set protected = protected + ["pyproject.toml", ".importlinter"] -%}
@@ -10,9 +11,12 @@
     {%- set protected = protected + ["playwright.config.ts"] -%}
   {%- endif -%}
 {%- endif -%}
+{%- if 'csharp' in stacks -%}
+  {%- set protected = protected + ["global.json", "Directory.Build.props", "Directory.Packages.props", ".editorconfig", csharp_project_name ~ ".slnx", "src/**/*.csproj", "tests/**/*.csproj"] -%}
+{%- endif -%}
 {
   "schema_version": 1,
-  "engine": ">={{ engine_series }},<{{ next_minor }}",
+  "engine": ">={{ min_engine }},<{{ next_minor }}",
   "engine_source": {{ engine_source | tojson }},
   "stacks": {{ stacks | tojson }},
   "harnesses": {{ harnesses | tojson }},

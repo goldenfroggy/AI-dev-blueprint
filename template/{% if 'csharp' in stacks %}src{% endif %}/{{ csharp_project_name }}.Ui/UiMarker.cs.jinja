@@ -1,0 +1,8 @@
+using {{ csharp_project_name }}.Core;
+
+namespace {{ csharp_project_name }}.Ui;
+
+public static class UiMarker
+{
+    public static bool IsReady => !string.IsNullOrEmpty(Greeter.Greet("ui"));
+}

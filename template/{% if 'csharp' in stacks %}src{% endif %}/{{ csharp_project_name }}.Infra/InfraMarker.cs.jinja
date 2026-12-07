@@ -1,0 +1,8 @@
+using {{ csharp_project_name }}.Core;
+
+namespace {{ csharp_project_name }}.Infra;
+
+public static class InfraMarker
+{
+    public static bool IsReady => !string.IsNullOrEmpty(Greeter.Greet("infra"));
+}
