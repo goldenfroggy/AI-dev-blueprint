@@ -17,7 +17,7 @@
 
 ---
 
-## Why `ai-dev-blueprint`?
+## Why `Ai-dev-blueprint`?
 
 AI coding agents drift in long contexts, take shortcuts (skipped tests, lint suppressions, disabled type checks), edit outside task scope, or weaken config files to force checks green. `ai-dev-blueprint` prevents that mechanically:
 
@@ -191,7 +191,7 @@ Select one or combine multiple stacks in Copier (for example `python + typescrip
 
 ## Documentation
 
-Start with **[Architecture (v3)](docs/ARCHITECTURE.md)** for system context, invariants, threat model, enforcement layers, and known limitations.
+Start with **[Architecture()](docs/ARCHITECTURE.md)** for system context, invariants, threat model, enforcement layers, and known limitations.
 
 ### Component Specifications
 
