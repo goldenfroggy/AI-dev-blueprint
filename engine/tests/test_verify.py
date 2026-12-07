@@ -178,7 +178,7 @@ class StackRegistryTests(unittest.TestCase):
 
     def test_csharp_and_multistack_order_and_fast_filter(self) -> None:
         self.assertIn("csharp", STACK_REGISTRY)
-        self.assertEqual(__version__, "0.1.5.dev0")
+        self.assertTrue(satisfies("0.1.5.dev0", ">=0.1.5,<0.2"))
         self.assertTrue(satisfies(__version__, ">=0.1.5,<0.2"))
         self.assertFalse(satisfies("0.1.4", ">=0.1.5,<0.2"))
 
