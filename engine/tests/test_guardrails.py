@@ -224,6 +224,13 @@ class PatternCatalogAndScanTests(unittest.TestCase):
             "unittest-skip": "test-weakening",
             "js-skip-only": "test-weakening",
             "pragma-no-cover": "coverage-bypass",
+            "csharp-pragma-disable": "lint-bypass",
+            "csharp-suppress-message": "lint-bypass",
+            "csharp-nullable-disable": "lint-bypass",
+            "csharp-resharper-disable": "lint-bypass",
+            "csharp-nowarn": "lint-bypass",
+            "csharp-test-skip": "test-weakening",
+            "csharp-test-ignore": "test-weakening",
         }
         actual = {p.id: p.category for p in PATTERNS}
         self.assertEqual(actual, expected)
@@ -263,6 +270,13 @@ class PatternCatalogAndScanTests(unittest.TestCase):
                 ("src/patterns.ts", 4, "biome-ignore"),
                 ("src/patterns.ts", 5, "js-skip-only"),
                 ("src/patterns.ts", 6, "js-skip-only"),
+                ("src/patterns.cs", 1, "csharp-pragma-disable"),
+                ("src/patterns.cs", 2, "csharp-suppress-message"),
+                ("src/patterns.cs", 3, "csharp-nullable-disable"),
+                ("src/patterns.cs", 4, "csharp-resharper-disable"),
+                ("src/patterns.cs", 5, "csharp-nowarn"),
+                ("src/patterns.cs", 6, "csharp-test-skip"),
+                ("src/patterns.cs", 7, "csharp-test-ignore"),
             ],
         )
 
@@ -411,6 +425,105 @@ class PatternCatalogAndScanTests(unittest.TestCase):
                     path="src/mod.py",
                     pattern="pragma-no-cover",
                     reason="platform guard",
+                ),
+            ),
+        )
+        self.assertFalse(has_blocking_findings(allowed))
+        self.assertTrue(allowed[0].allowed)
+
+    def test_csharp_suppression_and_test_weakening_patterns(self) -> None:
+        diffs = (
+            FileDiff(
+                path="src/Demo.Core/Service.cs",
+                status="added",
+                added_lines=(
+                    AddedLine(1, "# pragma warning disable CS8600"),
+                    AddedLine(2, '[assembly: SuppressMessage("Style", "IDE0059")]'),
+                    AddedLine(3, '[System.Diagnostics.CodeAnalysis.SuppressMessageAttribute("Design", "CA1031")]'),
+                    AddedLine(4, "#nullable disable"),
+                    AddedLine(5, "// ReSharper disable UnusedMember.Global"),
+                    AddedLine(6, "#pragma warning restore CS8600"),
+                    AddedLine(7, "#nullable enable"),
+                    AddedLine(8, "#nullable restore"),
+                    AddedLine(9, "// ReSharper restore all"),
+                    AddedLine(10, "[JsonIgnore]"),
+                    AddedLine(11, "[XmlIgnore]"),
+                    AddedLine(12, "[IgnoreDataMember]"),
+                    AddedLine(13, "[System.Text.Json.Serialization.JsonIgnore]"),
+                    AddedLine(14, "var head = items.Skip(1);"),
+                ),
+            ),
+            FileDiff(
+                path="src/Demo.Core/Demo.Core.csproj",
+                status="modified",
+                added_lines=(
+                    AddedLine(1, "<NoWarn>$(NoWarn);CS8600</NoWarn>"),
+                    AddedLine(2, "</NoWarn>"),
+                    AddedLine(3, "<NoWarning>false</NoWarning>"),
+                ),
+            ),
+            FileDiff(
+                path="tests/Demo.Tests/UnitTests.cs",
+                status="added",
+                added_lines=(
+                    AddedLine(1, '[Fact(Skip = "flaky")]'),
+                    AddedLine(2, '[Xunit.Theory(DisplayName = "x", Skip = "broken")]'),
+                    AddedLine(3, '    Skip = "multiline"'),
+                    AddedLine(4, "[Ignore]"),
+                    AddedLine(5, '[Ignore("pending")]'),
+                    AddedLine(6, '[IgnoreAttribute("pending")]'),
+                    AddedLine(7, '[Test, Ignore("pending")]'),
+                    AddedLine(8, '[NUnit.Framework.Ignore("pending")]'),
+                    AddedLine(9, "[Ignore, Test]"),
+                    AddedLine(10, "[Fact]"),
+                    AddedLine(11, '[Fact(DisplayName = "Skip test")]'),
+                ),
+            ),
+            FileDiff(
+                path="docs/guide.md",
+                status="modified",
+                added_lines=(AddedLine(1, "#pragma warning disable CS0168"),),
+            ),
+        )
+
+        findings = scan_file_diffs(diffs, source_dirs=DEFAULT_SOURCE_DIRS)
+        self.assertEqual(
+            [(f.path, f.line_no, f.rule) for f in findings],
+            [
+                ("src/Demo.Core/Service.cs", 1, "csharp-pragma-disable"),
+                ("src/Demo.Core/Service.cs", 2, "csharp-suppress-message"),
+                ("src/Demo.Core/Service.cs", 3, "csharp-suppress-message"),
+                ("src/Demo.Core/Service.cs", 4, "csharp-nullable-disable"),
+                ("src/Demo.Core/Service.cs", 5, "csharp-resharper-disable"),
+                ("src/Demo.Core/Demo.Core.csproj", 1, "csharp-nowarn"),
+                ("tests/Demo.Tests/UnitTests.cs", 1, "csharp-test-skip"),
+                ("tests/Demo.Tests/UnitTests.cs", 2, "csharp-test-skip"),
+                ("tests/Demo.Tests/UnitTests.cs", 3, "csharp-test-skip"),
+                ("tests/Demo.Tests/UnitTests.cs", 4, "csharp-test-ignore"),
+                ("tests/Demo.Tests/UnitTests.cs", 5, "csharp-test-ignore"),
+                ("tests/Demo.Tests/UnitTests.cs", 6, "csharp-test-ignore"),
+                ("tests/Demo.Tests/UnitTests.cs", 7, "csharp-test-ignore"),
+                ("tests/Demo.Tests/UnitTests.cs", 8, "csharp-test-ignore"),
+                ("tests/Demo.Tests/UnitTests.cs", 9, "csharp-test-ignore"),
+            ],
+        )
+        self.assertTrue(all(f.hint for f in findings))
+        self.assertIn("fix:", format_findings(findings))
+
+        allowed = scan_file_diffs(
+            (
+                FileDiff(
+                    path="src/Demo.Core/Service.cs",
+                    status="modified",
+                    added_lines=(AddedLine(1, "#pragma warning disable CS8600"),),
+                ),
+            ),
+            source_dirs=DEFAULT_SOURCE_DIRS,
+            allow_rules=(
+                AllowRule(
+                    path="src/Demo.Core/**",
+                    pattern="csharp-pragma-disable",
+                    reason="interop boundary",
                 ),
             ),
         )

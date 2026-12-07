@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,6 +121,7 @@ class DoctorProbes:
     find_repo_root: Callable[[Path], Path] | None = None
     get_git_config: Callable[[Path, str], str | None] | None = None
     is_ancestor: Callable[[Path, str, str], bool] | None = None
+    run_command: Callable[[Sequence[str], Path], tuple[int, str]] | None = None
 
 
 def _preview_items(items: Sequence[str], *, limit: int = _PREVIEW_LIMIT) -> str:
@@ -208,6 +211,179 @@ def _check_typescript_stack(
             "package.json and node_modules/ present",
         )
     return (node_check, npm_check, modules_check)
+
+
+def _default_run_command(argv: Sequence[str], cwd: Path) -> tuple[int, str]:
+    cmd = list(argv)
+    if cmd:
+        resolved = shutil.which(cmd[0])
+        if resolved is None:
+            return (1, f"{cmd[0]} not found on PATH")
+        cmd[0] = resolved
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        return (1, str(exc))
+    return (proc.returncode, proc.stdout)
+
+
+def _check_csharp_sdk(
+    repo_root: Path,
+    dotnet_bin: str | None,
+    probes: DoctorProbes,
+) -> DoctorCheck:
+    sdk_fix = (
+        "Install .NET 10 SDK matching global.json "
+        "(https://dotnet.microsoft.com/download/dotnet/10.0) "
+        "or run 'ai-guard unlock' to update global.json."
+    )
+    global_json_path = repo_root / "global.json"
+    if not global_json_path.is_file():
+        return DoctorCheck("dotnet-sdk", "fail", "global.json missing", fix=sdk_fix)
+
+    try:
+        parsed = json.loads(global_json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return DoctorCheck(
+            "dotnet-sdk",
+            "fail",
+            "global.json is unreadable or invalid JSON",
+            fix=sdk_fix,
+        )
+
+    sdk_section = parsed.get("sdk") if isinstance(parsed, dict) else None
+    raw_version = sdk_section.get("version") if isinstance(sdk_section, dict) else None
+    if not isinstance(raw_version, str) or not raw_version.strip():
+        return DoctorCheck(
+            "dotnet-sdk",
+            "fail",
+            "global.json is missing a valid sdk.version",
+            fix=sdk_fix,
+        )
+    sdk_ver = raw_version.strip()
+
+    if dotnet_bin is None:
+        return DoctorCheck(
+            "dotnet-sdk",
+            "fail",
+            f"dotnet not found on PATH (cannot verify SDK for global.json {sdk_ver})",
+            fix=sdk_fix,
+        )
+
+    run_cmd = _default_run_command if probes.run_command is None else probes.run_command
+    rc, output = run_cmd(["dotnet", "--version"], repo_root)
+    first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    if rc == 0:
+        detail = (
+            f"SDK {first_line} (global.json {sdk_ver})"
+            if first_line
+            else f"dotnet --version ok (global.json {sdk_ver})"
+        )
+        return DoctorCheck("dotnet-sdk", "ok", detail)
+
+    detail = (
+        f"dotnet --version failed for global.json {sdk_ver}: {first_line}"
+        if first_line
+        else f"dotnet --version failed for global.json {sdk_ver} (exit {rc})"
+    )
+    return DoctorCheck("dotnet-sdk", "fail", detail, fix=sdk_fix)
+
+
+def _check_csharp_restore(repo_root: Path) -> DoctorCheck:
+    restore_fix = "Run 'dotnet restore' from the repository root to restore NuGet packages."
+    solutions = sorted(
+        p.name
+        for p in repo_root.iterdir()
+        if p.is_file() and not p.is_symlink() and p.suffix in (".slnx", ".sln")
+    )
+    if not solutions:
+        return DoctorCheck(
+            "dotnet-restore",
+            "fail",
+            "no root .slnx/.sln file found",
+            fix=restore_fix,
+        )
+
+    csprojs: list[Path] = []
+    for folder_name in ("src", "tests"):
+        folder = repo_root / folder_name
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(
+            folder, topdown=True, followlinks=False
+        ):
+            current_dir = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in ("bin", "obj") and not (current_dir / d).is_symlink()
+            ]
+            for filename in filenames:
+                if not filename.endswith(".csproj"):
+                    continue
+                full = current_dir / filename
+                if full.is_file() and not full.is_symlink():
+                    csprojs.append(full)
+
+    csprojs.sort(key=lambda p: p.relative_to(repo_root).as_posix())
+    if not csprojs:
+        return DoctorCheck(
+            "dotnet-restore",
+            "fail",
+            "no .csproj files found under src/ or tests/",
+            fix=restore_fix,
+        )
+
+    missing = [
+        csproj.relative_to(repo_root).as_posix()
+        for csproj in csprojs
+        if not (csproj.parent / "obj" / "project.assets.json").is_file()
+    ]
+    if missing:
+        return DoctorCheck(
+            "dotnet-restore",
+            "fail",
+            f"missing obj/project.assets.json for {len(missing)} project(s): {_preview_items(missing)}",
+            fix=restore_fix,
+        )
+    return DoctorCheck(
+        "dotnet-restore",
+        "ok",
+        f"{solutions[0]} and {len(csprojs)} restored project(s)",
+    )
+
+
+def _check_csharp_stack(
+    repo_root: Path,
+    probes: DoctorProbes,
+    *,
+    ci: bool,
+) -> tuple[DoctorCheck, ...]:
+    which_fn = shutil.which if probes.which is None else probes.which
+    dotnet_bin = which_fn("dotnet")
+    dotnet_check = (
+        DoctorCheck("dotnet", "ok", dotnet_bin)
+        if dotnet_bin is not None
+        else DoctorCheck(
+            "dotnet",
+            "fail",
+            "dotnet not found on PATH",
+            fix="Install .NET 10 SDK (https://dotnet.microsoft.com/download/dotnet/10.0) and ensure 'dotnet' is on PATH.",
+        )
+    )
+    sdk_check = _check_csharp_sdk(repo_root, dotnet_bin, probes)
+    if ci:
+        return (dotnet_check, sdk_check)
+    return (dotnet_check, sdk_check, _check_csharp_restore(repo_root))
 
 
 def _check_media_stack(probes: DoctorProbes) -> tuple[DoctorCheck, ...]:
@@ -620,6 +796,8 @@ def run_doctor(
     checks: list[DoctorCheck] = [engine_check, git_check, uv_check]
     if policy is not None and "typescript" in policy.stacks:
         checks.extend(_check_typescript_stack(repo_root, active_probes, ci=ci))
+    if policy is not None and "csharp" in policy.stacks:
+        checks.extend(_check_csharp_stack(repo_root, active_probes, ci=ci))
     if policy is not None and "media" in policy.stacks and not ci:
         checks.extend(_check_media_stack(active_probes))
 

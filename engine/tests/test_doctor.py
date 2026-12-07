@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ai_guard.adapters import DRIFT_FIX_HINT, sync_adapters
@@ -110,6 +111,7 @@ def _healthy_probes(
     env_repo_path: Path | None = None,
     proc_version_text: str = "Linux version 6.8.0-generic",
     proc_mounts_text: str = "/dev/sda1 / ext4 rw 0 0\n",
+    run_command: Callable[[Sequence[str], Path], tuple[int, str]] | None = None,
 ) -> DoctorProbes:
     proc_ver = tmp_dir / "_proc_version"
     proc_mounts = tmp_dir / "_proc_mounts"
@@ -124,6 +126,7 @@ def _healthy_probes(
         proc_mounts_path=proc_mounts,
         euid=euid,
         env_repo_path=env_repo_path,
+        run_command=run_command,
     )
 
 
@@ -906,6 +909,188 @@ class DoctorTests(unittest.TestCase):
                 self.assertTrue(res_ci.passed)
                 self.assertEqual(self._by_name(res_ci, "ffprobe"), [])
                 self.assertEqual(self._by_name(res_ci, "ffmpeg"), [])
+            finally:
+                _make_tree_writable(base)
+
+    def test_csharp_stack_checks_local_and_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                _write_blueprint(
+                    root,
+                    {"stacks": ["python"], "harnesses": ["generic"]},
+                )
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+
+                # Non-csharp stack omits dotnet, dotnet-sdk, dotnet-restore locally and in CI.
+                py_local = run_doctor(root, engine_version="0.1.5.dev0", probes=_healthy_probes(base))
+                self.assertEqual(self._by_name(py_local, "dotnet"), [])
+                self.assertEqual(self._by_name(py_local, "dotnet-sdk"), [])
+                self.assertEqual(self._by_name(py_local, "dotnet-restore"), [])
+                py_ci = run_doctor(
+                    root, ci=True, engine_version="0.1.5.dev0", probes=_healthy_probes(base)
+                )
+                self.assertEqual(self._by_name(py_ci, "dotnet"), [])
+                self.assertEqual(self._by_name(py_ci, "dotnet-sdk"), [])
+                self.assertEqual(self._by_name(py_ci, "dotnet-restore"), [])
+
+                # Missing dotnet, global.json, and solution -> all 3 fail with actionable fixes.
+                unlock_repo(root, load_policy(root))
+                _write_blueprint(
+                    root,
+                    {
+                        "engine": ">=0.1.5,<0.2",
+                        "stacks": ["csharp"],
+                        "harnesses": ["generic"],
+                        "protected_files": ["global.json"],
+                    },
+                )
+                res_missing_all = run_doctor(
+                    root,
+                    engine_version="0.1.5.dev0",
+                    probes=_healthy_probes(base),
+                )
+                self._assert_actionable(res_missing_all)
+                self.assertFalse(res_missing_all.passed)
+                self.assertEqual(self._by_name(res_missing_all, "dotnet")[0].status, "fail")
+                self.assertEqual(self._by_name(res_missing_all, "dotnet-sdk")[0].status, "fail")
+                self.assertEqual(self._by_name(res_missing_all, "dotnet-restore")[0].status, "fail")
+
+                # Invalid global.json JSON & missing sdk.version -> dotnet-sdk fails.
+                cs_probes_fail_sdk = _healthy_probes(
+                    base,
+                    which_map={"dotnet": "/usr/bin/dotnet"},
+                    run_command=lambda _argv, _cwd: (1, "No .NET SDKs were found.\n"),
+                )
+                (root / "global.json").write_text("{bad", encoding="utf-8")
+                res_bad_json = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=cs_probes_fail_sdk
+                )
+                self._assert_actionable(res_bad_json)
+                self.assertEqual(self._by_name(res_bad_json, "dotnet")[0].status, "ok")
+                self.assertEqual(self._by_name(res_bad_json, "dotnet-sdk")[0].status, "fail")
+
+                (root / "global.json").write_text('{"sdk": {}}', encoding="utf-8")
+                res_missing_sdk_ver = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=cs_probes_fail_sdk
+                )
+                self._assert_actionable(res_missing_sdk_ver)
+                self.assertEqual(self._by_name(res_missing_sdk_ver, "dotnet-sdk")[0].status, "fail")
+
+                # Runtime-only host: dotnet on PATH, valid global.json, dotnet --version fails -> dotnet ok, dotnet-sdk fail.
+                (root / "global.json").write_text(
+                    '{"sdk": {"version": "10.0.100", "rollForward": "latestFeature"}}',
+                    encoding="utf-8",
+                )
+                res_runtime_only = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=cs_probes_fail_sdk
+                )
+                self._assert_actionable(res_runtime_only)
+                self.assertEqual(self._by_name(res_runtime_only, "dotnet")[0].status, "ok")
+                sdk_fail = self._by_name(res_runtime_only, "dotnet-sdk")[0]
+                self.assertEqual(sdk_fail.status, "fail")
+                self.assertIn(".NET 10 SDK", sdk_fail.fix or "")
+
+                # Solution present without .csproj -> dotnet-restore fails.
+                cs_probes_ok = _healthy_probes(
+                    base,
+                    which_map={"dotnet": "/usr/bin/dotnet"},
+                    run_command=lambda _argv, _cwd: (0, "10.0.100\n"),
+                )
+                (root / "Demo.slnx").write_text("<Solution />\n", encoding="utf-8")
+                res_no_csproj = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=cs_probes_ok
+                )
+                self._assert_actionable(res_no_csproj)
+                self.assertEqual(self._by_name(res_no_csproj, "dotnet-sdk")[0].status, "ok")
+                self.assertEqual(self._by_name(res_no_csproj, "dotnet-restore")[0].status, "fail")
+
+                # 2 csprojs, 1 missing obj/project.assets.json -> dotnet-restore fails listing it.
+                core_dir = root / "src" / "Demo.Core"
+                tests_dir = root / "tests" / "Demo.Tests"
+                (core_dir / "obj").mkdir(parents=True)
+                tests_dir.mkdir(parents=True)
+                (core_dir / "Demo.Core.csproj").write_text("<Project />\n", encoding="utf-8")
+                (tests_dir / "Demo.Tests.csproj").write_text("<Project />\n", encoding="utf-8")
+                (core_dir / "obj" / "project.assets.json").write_text("{}\n", encoding="utf-8")
+
+                res_partial_restore = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=cs_probes_ok
+                )
+                self._assert_actionable(res_partial_restore)
+                self.assertFalse(res_partial_restore.passed)
+                restore_fail = self._by_name(res_partial_restore, "dotnet-restore")[0]
+                self.assertEqual(restore_fail.status, "fail")
+                self.assertIn("tests/Demo.Tests/Demo.Tests.csproj", restore_fail.detail)
+                self.assertIn("dotnet restore", restore_fail.fix or "")
+
+                # CI mode runs dotnet & dotnet-sdk and skips dotnet-restore even when assets missing.
+                res_ci_ok = run_doctor(
+                    root, ci=True, engine_version="0.1.5.dev0", probes=cs_probes_ok
+                )
+                self._assert_actionable(res_ci_ok)
+                self.assertTrue(res_ci_ok.passed)
+                self.assertEqual(
+                    [c.name for c in res_ci_ok.checks],
+                    ["engine", "git", "uv", "dotnet", "dotnet-sdk", "adapter-drift"],
+                )
+
+                # CI mode fails if dotnet is missing or dotnet --version fails.
+                res_ci_fail_sdk = run_doctor(
+                    root, ci=True, engine_version="0.1.5.dev0", probes=cs_probes_fail_sdk
+                )
+                self._assert_actionable(res_ci_fail_sdk)
+                self.assertFalse(res_ci_fail_sdk.passed)
+                self.assertEqual(self._by_name(res_ci_fail_sdk, "dotnet-sdk")[0].status, "fail")
+
+                # All project.assets.json present -> all 3 C# checks ok.
+                (tests_dir / "obj").mkdir(parents=True)
+                (tests_dir / "obj" / "project.assets.json").write_text("{}\n", encoding="utf-8")
+                lock_repo(root, load_policy(root))
+                res_cs_ok = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=cs_probes_ok
+                )
+                self._assert_actionable(res_cs_ok)
+                self.assertTrue(res_cs_ok.passed)
+                self.assertEqual(self._by_name(res_cs_ok, "dotnet")[0].status, "ok")
+                self.assertEqual(self._by_name(res_cs_ok, "dotnet-sdk")[0].status, "ok")
+                self.assertEqual(self._by_name(res_cs_ok, "dotnet-restore")[0].status, "ok")
+
+                # Multi-stack ["python", "typescript", "csharp"] healthy -> all stack checks ok.
+                unlock_repo(root, load_policy(root))
+                (root / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+                (root / "node_modules").mkdir()
+                (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+                _write_blueprint(
+                    root,
+                    {
+                        "engine": ">=0.1.5,<0.2",
+                        "stacks": ["python", "typescript", "csharp"],
+                        "harnesses": ["generic"],
+                        "protected_files": ["pyproject.toml", "package.json", "global.json"],
+                    },
+                )
+                lock_repo(root, load_policy(root))
+                multi_probes = _healthy_probes(
+                    base,
+                    which_map={
+                        "node": "/usr/bin/node",
+                        "npm": "/usr/bin/npm",
+                        "dotnet": "/usr/bin/dotnet",
+                    },
+                    run_command=lambda _argv, _cwd: (0, "10.0.100\n"),
+                )
+                res_multi = run_doctor(
+                    root, engine_version="0.1.5.dev0", probes=multi_probes
+                )
+                report = self._assert_actionable(res_multi)
+                self.assertTrue(res_multi.passed, report)
+                for expected in ("node", "npm", "node-modules", "dotnet", "dotnet-sdk", "dotnet-restore"):
+                    self.assertEqual(self._by_name(res_multi, expected)[0].status, "ok", expected)
             finally:
                 _make_tree_writable(base)
 

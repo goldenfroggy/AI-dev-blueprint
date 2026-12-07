@@ -34,3 +34,23 @@ index 0000000..7654321
 +it.skip("x", () => {});
 +describe.only("y", () => {});
 +const ok = "ts-ignore without at";
+diff --git a/src/patterns.cs b/src/patterns.cs
+new file mode 100644
+index 0000000..abcdef1
+--- /dev/null
++++ b/src/patterns.cs
+@@ -0,0 +1,14 @@
++#pragma warning disable CS8600
++[SuppressMessage("Style", "IDE0059")]
++#nullable disable
++// ReSharper disable once UnusedMember.Global
++<NoWarn>CS8600</NoWarn>
++[Fact(Skip = "flaky")]
++[Ignore("later")]
++#pragma warning restore CS8600
++#nullable enable
++// ReSharper restore all
++[JsonIgnore]
++[XmlIgnore]
++[IgnoreDataMember]
++var slice = items.Skip(1);

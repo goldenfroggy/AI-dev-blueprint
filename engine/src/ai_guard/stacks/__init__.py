@@ -20,6 +20,7 @@ class Check:
     runtime: bool = False
 
 
+from ai_guard.stacks.csharp import CHECKS as CSHARP_CHECKS
 from ai_guard.stacks.media import CHECKS as MEDIA_CHECKS
 from ai_guard.stacks.python import CHECKS as PYTHON_CHECKS
 from ai_guard.stacks.python import build_python_checks
@@ -28,6 +29,7 @@ from ai_guard.stacks.typescript import CHECKS as TYPESCRIPT_CHECKS
 STACK_REGISTRY: dict[str, list[Check]] = {
     "python": PYTHON_CHECKS,
     "typescript": TYPESCRIPT_CHECKS,
+    "csharp": CSHARP_CHECKS,
     "media": MEDIA_CHECKS,
 }
 KNOWN_STACKS: frozenset[str] = frozenset(STACK_REGISTRY)
