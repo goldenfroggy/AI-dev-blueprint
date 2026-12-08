@@ -7,6 +7,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ai_guard.core.globs import normalize_path
 from ai_guard.core.version import Clause, VersionError, parse_range
@@ -20,6 +21,11 @@ DEFAULT_COVERAGE_MIN_PERCENT: float = 80.0
 DEFAULT_COVERAGE_SOURCE: tuple[str, ...] = ("src",)
 DEFAULT_VULTURE_PATHS: tuple[str, ...] = ("src",)
 DEFAULT_VULTURE_MIN_CONFIDENCE: int = 80
+DEFAULT_AUTONOMY_BASE: str = "main"
+DEFAULT_AUTONOMY_BRANCH_PREFIX: str = "ai/"
+DEFAULT_AUTONOMY_BACKLOG: str = "docs/BACKLOG.md"
+DEFAULT_AUTONOMY_MERGE: Literal["manual", "auto"] = "manual"
+DEFAULT_AUTONOMY_REVIEW_GATES: tuple[str, ...] = ("local",)
 
 _REQUIRED_KEYS = frozenset(
     {
@@ -39,6 +45,7 @@ _OPTIONAL_KEYS = frozenset(
         "tier1_max_lines",
         "media",
         "clean_code",
+        "autonomy",
     }
 )
 _KNOWN_KEYS = _REQUIRED_KEYS | _OPTIONAL_KEYS
@@ -46,6 +53,34 @@ _ALLOW_KEYS = frozenset({"path", "pattern", "reason"})
 _CLEAN_CODE_KEYS = frozenset({"coverage", "vulture"})
 _COVERAGE_GATE_KEYS = frozenset({"enabled", "min_percent", "source"})
 _VULTURE_GATE_KEYS = frozenset({"enabled", "paths", "min_confidence", "whitelist"})
+_AUTONOMY_KEYS = frozenset(
+    {
+        "enabled",
+        "base",
+        "branch_prefix",
+        "backlog",
+        "merge",
+        "review_gates",
+        "executor",
+        "reviewers",
+        "budgets",
+        "notifications",
+    }
+)
+_AUTONOMY_BUDGET_KEYS = frozenset(
+    {
+        "max_task_iterations",
+        "max_task_minutes",
+        "max_task_consecutive_failures",
+        "max_run_tasks",
+        "max_run_minutes",
+        "max_run_consecutive_failures",
+        "reviewer_timeout_seconds",
+    }
+)
+_AUTONOMY_NOTIFICATION_KEYS = frozenset({"pr_comment", "issue_on_stuck"})
+_AUTONOMY_MERGE_MODES = frozenset({"manual", "auto"})
+_AUTONOMY_REVIEW_GATES = frozenset({"local", "ci"})
 _MEDIA_KEYS = frozenset(
     {
         "paths",
@@ -117,6 +152,51 @@ class CleanCodeConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AutonomyBudgetsConfig:
+    """Optional autonomous-mode budget limits."""
+
+    max_task_iterations: int = 12
+    max_task_minutes: int = 45
+    max_task_consecutive_failures: int = 3
+    max_run_tasks: int = 10
+    max_run_minutes: int = 180
+    max_run_consecutive_failures: int = 2
+    reviewer_timeout_seconds: int = 300
+
+
+@dataclass(frozen=True, slots=True)
+class AutonomyNotificationsConfig:
+    """Optional autonomous-mode GitHub notification toggles."""
+
+    pr_comment: bool = True
+    issue_on_stuck: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewerCommandConfig:
+    """Configured headless reviewer command keyed by vendor/model."""
+
+    id: str
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AutonomyConfig:
+    """Optional autonomous mode configuration from .blueprint.json."""
+
+    enabled: bool = False
+    base: str = DEFAULT_AUTONOMY_BASE
+    branch_prefix: str = DEFAULT_AUTONOMY_BRANCH_PREFIX
+    backlog: str = DEFAULT_AUTONOMY_BACKLOG
+    merge: Literal["manual", "auto"] = DEFAULT_AUTONOMY_MERGE
+    review_gates: tuple[str, ...] = DEFAULT_AUTONOMY_REVIEW_GATES
+    executor: str | None = None
+    reviewers: tuple[ReviewerCommandConfig, ...] = ()
+    budgets: AutonomyBudgetsConfig = AutonomyBudgetsConfig()
+    notifications: AutonomyNotificationsConfig = AutonomyNotificationsConfig()
+
+
+@dataclass(frozen=True, slots=True)
 class Policy:
     """Validated configuration loaded from .blueprint.json."""
 
@@ -133,6 +213,7 @@ class Policy:
     tier1_max_lines: int
     media: MediaConfig = MediaConfig()
     clean_code: CleanCodeConfig = CleanCodeConfig()
+    autonomy: AutonomyConfig = AutonomyConfig()
 
 
 def _is_strict_int(value: object) -> bool:
@@ -482,6 +563,206 @@ def _parse_clean_code(value: object, source: str) -> CleanCodeConfig:
     return CleanCodeConfig(coverage=coverage, vulture=vulture)
 
 
+_BRANCH_FORBIDDEN_SUBSTRINGS = ("..", "^", "~", ":", "?", "*", "[", "\\", "//", "@{")
+
+
+def _validate_branch_name(value: object, field: str, source: str) -> str:
+    branch = _require_non_empty_str(value, field, source)
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in branch):
+        raise PolicyError(f"{source}: {field!r} must not contain whitespace or control characters")
+    if branch.startswith("/") or branch.endswith("/") or branch.startswith("-") or branch.startswith(".") or branch.endswith("."):
+        raise PolicyError(f"{source}: {field!r} is not a valid branch name ({branch!r})")
+    if branch.endswith(".lock") or any(seg.endswith(".lock") for seg in branch.split("/")):
+        raise PolicyError(f"{source}: {field!r} must not end with '.lock' ({branch!r})")
+    if any(tok in branch for tok in _BRANCH_FORBIDDEN_SUBSTRINGS):
+        raise PolicyError(f"{source}: {field!r} contains forbidden git ref characters ({branch!r})")
+    return branch
+
+
+def _validate_branch_prefix(value: object, base: str, field: str, source: str) -> str:
+    prefix = _require_non_empty_str(value, field, source)
+    if not prefix.endswith("/") or prefix.startswith("/") or prefix == "/":
+        raise PolicyError(
+            f"{source}: {field!r} must be a non-empty ref prefix ending with '/' (got {prefix!r})"
+        )
+    _validate_branch_name(prefix[:-1], field, source)
+    if prefix == f"{base}/" or base.startswith(prefix):
+        raise PolicyError(
+            f"{source}: {field!r} ({prefix!r}) conflicts with autonomy.base ({base!r})"
+        )
+    return prefix
+
+
+def _validate_vendor_model(value: object, field: str, source: str) -> str:
+    ident = _require_non_empty_str(value, field, source)
+    if any(ch.isspace() for ch in ident):
+        raise PolicyError(f"{source}: {field!r} must not contain whitespace ({ident!r})")
+    if ident.count("/") != 1:
+        raise PolicyError(f"{source}: {field!r} must be formatted as '<vendor>/<model>' (got {ident!r})")
+    vendor, model = ident.split("/", 1)
+    if not vendor or not model:
+        raise PolicyError(f"{source}: {field!r} must be formatted as '<vendor>/<model>' (got {ident!r})")
+    return ident
+
+
+def _parse_autonomy_budgets(value: object, source: str) -> AutonomyBudgetsConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'autonomy.budgets' must be an object")
+
+    unknown = sorted(set(value.keys()) - _AUTONOMY_BUDGET_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'autonomy.budgets' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    defaults = AutonomyBudgetsConfig()
+    parsed: dict[str, int] = {}
+    for key in _AUTONOMY_BUDGET_KEYS:
+        if key not in value:
+            parsed[key] = getattr(defaults, key)
+            continue
+        raw = value[key]
+        if not _is_strict_int(raw) or raw < 1:
+            raise PolicyError(f"{source}: 'autonomy.budgets.{key}' must be an integer >= 1")
+        parsed[key] = raw
+    return AutonomyBudgetsConfig(**parsed)
+
+
+def _parse_autonomy_notifications(value: object, source: str) -> AutonomyNotificationsConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'autonomy.notifications' must be an object")
+
+    unknown = sorted(set(value.keys()) - _AUTONOMY_NOTIFICATION_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'autonomy.notifications' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    pr_comment = (
+        _require_bool_field(value["pr_comment"], "autonomy.notifications.pr_comment", source)
+        if "pr_comment" in value
+        else True
+    )
+    issue_on_stuck = (
+        _require_bool_field(
+            value["issue_on_stuck"], "autonomy.notifications.issue_on_stuck", source
+        )
+        if "issue_on_stuck" in value
+        else True
+    )
+    return AutonomyNotificationsConfig(pr_comment=pr_comment, issue_on_stuck=issue_on_stuck)
+
+
+def _parse_autonomy_reviewers(
+    value: object,
+    source: str,
+) -> tuple[ReviewerCommandConfig, ...]:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'autonomy.reviewers' must be an object")
+
+    reviewers: list[ReviewerCommandConfig] = []
+    for raw_id, raw_argv in value.items():
+        reviewer_id = _validate_vendor_model(raw_id, f"autonomy.reviewers[{raw_id!r}]", source)
+        argv = _require_str_list(raw_argv, f"autonomy.reviewers.{reviewer_id}", source)
+        if not argv:
+            raise PolicyError(
+                f"{source}: 'autonomy.reviewers.{reviewer_id}' must be a non-empty command list"
+            )
+        reviewers.append(ReviewerCommandConfig(id=reviewer_id, argv=argv))
+    return tuple(reviewers)
+
+
+def _parse_autonomy(value: object, source: str) -> AutonomyConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'autonomy' must be an object")
+
+    unknown = sorted(set(value.keys()) - _AUTONOMY_KEYS)
+    if unknown:
+        raise PolicyError(f"{source}: 'autonomy' has unknown key(s): {', '.join(unknown)}")
+
+    enabled = (
+        _require_bool_field(value["enabled"], "autonomy.enabled", source)
+        if "enabled" in value
+        else False
+    )
+    base = (
+        _validate_branch_name(value["base"], "autonomy.base", source)
+        if "base" in value
+        else DEFAULT_AUTONOMY_BASE
+    )
+    branch_prefix = (
+        _validate_branch_prefix(value["branch_prefix"], base, "autonomy.branch_prefix", source)
+        if "branch_prefix" in value
+        else DEFAULT_AUTONOMY_BRANCH_PREFIX
+    )
+    backlog = (
+        _require_repo_relative_path(value["backlog"], "autonomy.backlog", source)
+        if "backlog" in value
+        else DEFAULT_AUTONOMY_BACKLOG
+    )
+
+    if "merge" in value:
+        raw_merge = value["merge"]
+        if not isinstance(raw_merge, str) or raw_merge not in _AUTONOMY_MERGE_MODES:
+            raise PolicyError(f"{source}: 'autonomy.merge' must be 'manual' or 'auto'")
+        merge: Literal["manual", "auto"] = raw_merge  # type: ignore[assignment]
+    else:
+        merge = DEFAULT_AUTONOMY_MERGE
+
+    if "review_gates" in value:
+        gates = _require_str_list(value["review_gates"], "autonomy.review_gates", source)
+        if not gates:
+            raise PolicyError(f"{source}: 'autonomy.review_gates' must not be empty")
+        seen_gates: set[str] = set()
+        for idx, gate in enumerate(gates):
+            if gate not in _AUTONOMY_REVIEW_GATES:
+                raise PolicyError(
+                    f"{source}: 'autonomy.review_gates'[{idx}] must be 'local' or 'ci' (got {gate!r})"
+                )
+            if gate in seen_gates:
+                raise PolicyError(
+                    f"{source}: 'autonomy.review_gates' contains duplicate entry {gate!r}"
+                )
+            seen_gates.add(gate)
+        review_gates = gates
+    else:
+        review_gates = DEFAULT_AUTONOMY_REVIEW_GATES
+
+    executor = (
+        _validate_vendor_model(value["executor"], "autonomy.executor", source)
+        if value.get("executor") is not None
+        else None
+    )
+    reviewers = (
+        _parse_autonomy_reviewers(value["reviewers"], source)
+        if "reviewers" in value
+        else ()
+    )
+    budgets = (
+        _parse_autonomy_budgets(value["budgets"], source)
+        if "budgets" in value
+        else AutonomyBudgetsConfig()
+    )
+    notifications = (
+        _parse_autonomy_notifications(value["notifications"], source)
+        if "notifications" in value
+        else AutonomyNotificationsConfig()
+    )
+
+    return AutonomyConfig(
+        enabled=enabled,
+        base=base,
+        branch_prefix=branch_prefix,
+        backlog=backlog,
+        merge=merge,
+        review_gates=review_gates,
+        executor=executor,
+        reviewers=reviewers,
+        budgets=budgets,
+        notifications=notifications,
+    )
+
+
 def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
     """Validate and convert a parsed JSON object into a Policy."""
     if not isinstance(data, dict):
@@ -569,6 +850,11 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
         if "clean_code" in data
         else CleanCodeConfig()
     )
+    autonomy = (
+        _parse_autonomy(data["autonomy"], source)
+        if "autonomy" in data
+        else AutonomyConfig()
+    )
     whitelist = clean_code.vulture.whitelist
     if whitelist and all(normalize_path(p) != whitelist for p in protected_files):
         protected_files = (*protected_files, whitelist)
@@ -587,6 +873,7 @@ def parse_policy(data: object, *, source: str = POLICY_FILENAME) -> Policy:
         tier1_max_lines=tier1_max_lines,
         media=media,
         clean_code=clean_code,
+        autonomy=autonomy,
     )
 
 

@@ -9,6 +9,11 @@ import unittest
 from pathlib import Path
 
 from ai_guard.core.policy import (
+    DEFAULT_AUTONOMY_BACKLOG,
+    DEFAULT_AUTONOMY_BASE,
+    DEFAULT_AUTONOMY_BRANCH_PREFIX,
+    DEFAULT_AUTONOMY_MERGE,
+    DEFAULT_AUTONOMY_REVIEW_GATES,
     DEFAULT_COVERAGE_MIN_PERCENT,
     DEFAULT_COVERAGE_SOURCE,
     DEFAULT_MEDIA_PATHS,
@@ -19,16 +24,21 @@ from ai_guard.core.policy import (
     POLICY_FILENAME,
     SUPPORTED_SCHEMAS,
     AllowRule,
+    AutonomyBudgetsConfig,
+    AutonomyConfig,
+    AutonomyNotificationsConfig,
     CleanCodeConfig,
     CoverageGateConfig,
     MediaConfig,
     Policy,
     PolicyError,
+    ReviewerCommandConfig,
     VultureGateConfig,
     load_policy,
     parse_policy,
 )
-from ai_guard.core.version import Clause
+from ai_guard import __version__
+from ai_guard.core.version import Clause, satisfies
 
 
 def _minimal_payload() -> dict[str, object]:
@@ -498,6 +508,144 @@ class ParsePolicyTests(unittest.TestCase):
             with self.subTest(clean_code=bad_cc):
                 with self.assertRaises(PolicyError) as ctx:
                     parse_policy({**_minimal_payload(), "clean_code": bad_cc})
+                self.assertIn(expected_field, str(ctx.exception))
+
+    def test_parses_optional_autonomy_config_and_keeps_backlog_unprotected(self) -> None:
+        default_policy = parse_policy(_minimal_payload())
+        self.assertEqual(default_policy.autonomy, AutonomyConfig())
+        self.assertFalse(default_policy.autonomy.enabled)
+        self.assertEqual(default_policy.autonomy.base, DEFAULT_AUTONOMY_BASE)
+        self.assertEqual(default_policy.autonomy.branch_prefix, DEFAULT_AUTONOMY_BRANCH_PREFIX)
+        self.assertEqual(default_policy.autonomy.backlog, DEFAULT_AUTONOMY_BACKLOG)
+        self.assertEqual(default_policy.autonomy.merge, DEFAULT_AUTONOMY_MERGE)
+        self.assertEqual(default_policy.autonomy.review_gates, DEFAULT_AUTONOMY_REVIEW_GATES)
+        self.assertIsNone(default_policy.autonomy.executor)
+        self.assertEqual(default_policy.autonomy.reviewers, ())
+        self.assertEqual(default_policy.autonomy.budgets, AutonomyBudgetsConfig())
+        self.assertEqual(default_policy.autonomy.notifications, AutonomyNotificationsConfig())
+
+        empty_auto = parse_policy({**_minimal_payload(), "autonomy": {}})
+        self.assertEqual(empty_auto.autonomy, AutonomyConfig())
+
+        full_raw = {
+            **_minimal_payload(),
+            "autonomy": {
+                "enabled": True,
+                "base": "develop",
+                "branch_prefix": "bot/tasks/",
+                "backlog": r"docs\queue\BACKLOG.md",
+                "merge": "auto",
+                "review_gates": ["ci", "local"],
+                "executor": "anthropic/claude-sonnet-4",
+                "reviewers": {
+                    "openai/gpt-5": ["codex", "exec", "-"],
+                    "google/gemini-2.5-pro": ["gemini", "-p"],
+                },
+                "budgets": {
+                    "max_task_iterations": 8,
+                    "max_task_minutes": 30,
+                    "max_task_consecutive_failures": 2,
+                    "max_run_tasks": 5,
+                    "max_run_minutes": 90,
+                    "max_run_consecutive_failures": 1,
+                    "reviewer_timeout_seconds": 120,
+                },
+                "notifications": {
+                    "pr_comment": False,
+                    "issue_on_stuck": True,
+                },
+            },
+        }
+        full_policy = parse_policy(full_raw)
+        self.assertEqual(
+            full_policy.autonomy,
+            AutonomyConfig(
+                enabled=True,
+                base="develop",
+                branch_prefix="bot/tasks/",
+                backlog="docs/queue/BACKLOG.md",
+                merge="auto",
+                review_gates=("ci", "local"),
+                executor="anthropic/claude-sonnet-4",
+                reviewers=(
+                    ReviewerCommandConfig("openai/gpt-5", ("codex", "exec", "-")),
+                    ReviewerCommandConfig("google/gemini-2.5-pro", ("gemini", "-p")),
+                ),
+                budgets=AutonomyBudgetsConfig(
+                    max_task_iterations=8,
+                    max_task_minutes=30,
+                    max_task_consecutive_failures=2,
+                    max_run_tasks=5,
+                    max_run_minutes=90,
+                    max_run_consecutive_failures=1,
+                    reviewer_timeout_seconds=120,
+                ),
+                notifications=AutonomyNotificationsConfig(
+                    pr_comment=False,
+                    issue_on_stuck=True,
+                ),
+            ),
+        )
+        self.assertNotIn("docs/queue/BACKLOG.md", full_policy.protected_files)
+        self.assertNotIn("docs/BACKLOG.md", default_policy.protected_files)
+        self.assertTrue(satisfies(__version__, ">=0.1.6,<0.2"))
+        self.assertTrue(satisfies(__version__, ">=0.1.5,<0.2"))
+        self.assertFalse(satisfies("0.1.5", ">=0.1.6,<0.2"))
+
+    def test_rejects_invalid_autonomy_config(self) -> None:
+        bad_cases: list[tuple[object, str]] = [
+            ("not-a-dict", "autonomy"),
+            ({"unknown_key": 1}, "unknown_key"),
+            ({"enabled": "yes"}, "autonomy.enabled"),
+            ({"enabled": 1}, "autonomy.enabled"),
+            ({"base": ""}, "autonomy.base"),
+            ({"base": "main branch"}, "autonomy.base"),
+            ({"base": "feat..main"}, "autonomy.base"),
+            ({"base": "/main"}, "autonomy.base"),
+            ({"base": "main/"}, "autonomy.base"),
+            ({"base": "-main"}, "autonomy.base"),
+            ({"base": "main.lock"}, "autonomy.base"),
+            ({"base": "a^b"}, "autonomy.base"),
+            ({"branch_prefix": "ai"}, "autonomy.branch_prefix"),
+            ({"branch_prefix": "/ai/"}, "autonomy.branch_prefix"),
+            ({"branch_prefix": "main/"}, "autonomy.branch_prefix"),
+            ({"base": "ai/feat", "branch_prefix": "ai/"}, "autonomy.branch_prefix"),
+            ({"branch_prefix": "ai /"}, "autonomy.branch_prefix"),
+            ({"backlog": ""}, "autonomy.backlog"),
+            ({"backlog": "/docs/BACKLOG.md"}, "autonomy.backlog"),
+            ({"backlog": r"C:\BACKLOG.md"}, "autonomy.backlog"),
+            ({"backlog": "../BACKLOG.md"}, "autonomy.backlog"),
+            ({"merge": "fast"}, "autonomy.merge"),
+            ({"merge": True}, "autonomy.merge"),
+            ({"review_gates": []}, "autonomy.review_gates"),
+            ({"review_gates": "local"}, "autonomy.review_gates"),
+            ({"review_gates": ["remote"]}, "autonomy.review_gates"),
+            ({"review_gates": ["local", "local"]}, "autonomy.review_gates"),
+            ({"executor": "claude"}, "autonomy.executor"),
+            ({"executor": "a/b/c"}, "autonomy.executor"),
+            ({"executor": "/claude"}, "autonomy.executor"),
+            ({"executor": "anthropic/"}, "autonomy.executor"),
+            ({"executor": "anthropic/claude 4"}, "autonomy.executor"),
+            ({"reviewers": []}, "autonomy.reviewers"),
+            ({"reviewers": {"bad": ["cmd"]}}, "autonomy.reviewers['bad']"),
+            ({"reviewers": {"openai/gpt-5": []}}, "autonomy.reviewers.openai/gpt-5"),
+            ({"reviewers": {"openai/gpt-5": "cmd"}}, "autonomy.reviewers.openai/gpt-5"),
+            ({"reviewers": {"openai/gpt-5": [""]}}, "autonomy.reviewers.openai/gpt-5"),
+            ({"budgets": []}, "autonomy.budgets"),
+            ({"budgets": {"extra": 1}}, "extra"),
+            ({"budgets": {"max_task_iterations": True}}, "autonomy.budgets.max_task_iterations"),
+            ({"budgets": {"max_task_minutes": 0}}, "autonomy.budgets.max_task_minutes"),
+            ({"budgets": {"max_run_tasks": -1}}, "autonomy.budgets.max_run_tasks"),
+            ({"budgets": {"reviewer_timeout_seconds": 1.5}}, "autonomy.budgets.reviewer_timeout_seconds"),
+            ({"notifications": []}, "autonomy.notifications"),
+            ({"notifications": {"extra": True}}, "extra"),
+            ({"notifications": {"pr_comment": "yes"}}, "autonomy.notifications.pr_comment"),
+            ({"notifications": {"issue_on_stuck": 0}}, "autonomy.notifications.issue_on_stuck"),
+        ]
+        for bad_auto, expected_field in bad_cases:
+            with self.subTest(autonomy=bad_auto):
+                with self.assertRaises(PolicyError) as ctx:
+                    parse_policy({**_minimal_payload(), "autonomy": bad_auto})
                 self.assertIn(expected_field, str(ctx.exception))
 
 

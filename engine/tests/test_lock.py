@@ -192,6 +192,45 @@ class StateTests(unittest.TestCase):
             self.assertEqual(from_corrupt, TaskState(unlocked=False))
             self.assertEqual(load_state(root), TaskState(unlocked=False))
 
+    def test_task_state_auto_flag_roundtrip_compat_validation_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+
+            # Backward-compatible load when legacy state.json omits "auto"
+            spath = state_path(root)
+            spath.parent.mkdir(parents=True, exist_ok=True)
+            spath.write_text(
+                json.dumps({"schema": 1, "phase": "execute", "task_id": "t1", "tier": 2}),
+                encoding="utf-8",
+            )
+            loaded_legacy = load_state(root)
+            self.assertFalse(loaded_legacy.auto)
+
+            # Roundtrip with auto=True and reset_state clears auto=False
+            auto_state = TaskState(
+                schema=1,
+                phase="execute",
+                task_id="20261208-1200-feat",
+                tier=2,
+                worktree=True,
+                worktree_branch="ai/20261208-1200-feat",
+                auto=True,
+            )
+            save_state(root, auto_state)
+            self.assertTrue(load_state(root).auto)
+            reset = reset_state(root)
+            self.assertFalse(reset.auto)
+
+            # Strict bool validation
+            spath.write_text(
+                json.dumps({"schema": 1, "phase": "idle", "auto": "true"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(StateError) as ctx:
+                load_state(root)
+            self.assertIn("'auto' must be a boolean", str(ctx.exception))
+
 
 class LockAndUnlockTests(unittest.TestCase):
     def test_lock_and_unlock_real_permissions_and_idempotence(self) -> None:

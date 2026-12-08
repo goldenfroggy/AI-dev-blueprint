@@ -110,6 +110,7 @@ class CliSkeletonTests(unittest.TestCase):
             ["task", "start", "a.md", "--micro"],
             ["task", "start", "a.md", "--micro", "--worktree"],
             ["adapters"],
+            ["auto"],
             ["hook", "claude"],
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -1703,6 +1704,79 @@ class HookCliTests(unittest.TestCase):
             ):
                 os.environ.pop("GIT_DIR", None)
                 self.assertEqual(get_git_dir(rel_wt), rel_target.resolve())
+
+
+class AutoCliTests(unittest.TestCase):
+    def test_auto_status_stop_resume_and_corrupt_state_through_cli(self) -> None:
+        from ai_guard.core.state import AutoState, AutoTaskRecord, auto_state_path, save_auto_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _init_git_repo(root)
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            _write_blueprint(root, {"engine": ">=0.1.6,<0.2"})
+
+            # Disabled: status succeeds, resume fails with fix:
+            code, stdout, stderr = _run_in_dir(root, ["auto", "status"])
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(stderr, "")
+            self.assertIn("enabled: false", stdout)
+
+            code, stdout, stderr = _run_in_dir(root, ["auto", "resume"])
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertEqual(stdout, "")
+            self.assertIn("autonomy is disabled", stderr)
+            self.assertIn("fix:", stderr)
+
+            # Enable autonomy and exercise stop + resume
+            _write_blueprint(
+                root,
+                {
+                    "engine": ">=0.1.6,<0.2",
+                    "autonomy": {"enabled": True},
+                },
+            )
+            save_auto_state(
+                root,
+                AutoState(
+                    active=True,
+                    run_id="cli-run",
+                    tasks={"docs/specs/feat.md": AutoTaskRecord(status="needs_human")},
+                ),
+            )
+
+            code, stdout, stderr = _run_in_dir(
+                root, ["auto", "stop", "--reason", "cli halt"]
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(stderr, "")
+            self.assertIn("cli halt", stdout)
+
+            code, stdout, stderr = _run_in_dir(
+                root, ["auto", "resume", "--spec", "docs/specs/feat.md"]
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(stderr, "")
+            self.assertIn("reset docs/specs/feat.md to pending", stdout)
+
+            # Corrupt auto-state.json -> EXIT_CONFIG (3) on status and resume
+            auto_state_path(root).write_text("{corrupt", encoding="utf-8")
+            code, _stdout, stderr = _run_in_dir(root, ["auto", "status"])
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("ai-guard auto stop", stderr)
 
 
 if __name__ == "__main__":
