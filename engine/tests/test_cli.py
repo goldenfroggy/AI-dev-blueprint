@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from ai_guard import __version__, cli
-from ai_guard.core.state import TaskState, save_state
+from ai_guard.core.state import AutoState, TaskState, save_auto_state, save_state
 
 _FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
@@ -1671,15 +1671,28 @@ class HookCliTests(unittest.TestCase):
                 self.assertEqual(err, "")
                 self.assertEqual(json.loads(out)["decision"], "deny")
 
-    def test_get_git_dir_worktree_gitfile_fast_path(self) -> None:
-        from ai_guard.core.gitutil import get_git_dir
+    def test_get_git_dir_and_common_dir_fast_paths(self) -> None:
+        from ai_guard.core.gitutil import get_git_common_dir, get_git_dir
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
+            main_repo = base / "main_repo"
+            (main_repo / ".git").mkdir(parents=True)
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch(
+                    "subprocess.run", side_effect=AssertionError("unexpected subprocess")
+                ),
+            ):
+                os.environ.pop("GIT_DIR", None)
+                os.environ.pop("GIT_COMMON_DIR", None)
+                self.assertEqual(get_git_common_dir(main_repo), (main_repo / ".git").resolve())
+
             wt = base / "wt"
             wt.mkdir()
             target_dir = base / "main" / ".git" / "worktrees" / "wt"
             target_dir.mkdir(parents=True)
+            (target_dir / "commondir").write_text("../..\n", encoding="utf-8")
             (wt / ".git").write_text(f"gitdir: {target_dir}\n", encoding="utf-8")
 
             with (
@@ -1689,7 +1702,9 @@ class HookCliTests(unittest.TestCase):
                 ),
             ):
                 os.environ.pop("GIT_DIR", None)
+                os.environ.pop("GIT_COMMON_DIR", None)
                 self.assertEqual(get_git_dir(wt), target_dir.resolve())
+                self.assertEqual(get_git_common_dir(wt), (base / "main" / ".git").resolve())
 
             rel_wt = base / "rel_wt"
             rel_wt.mkdir()
@@ -1705,78 +1720,187 @@ class HookCliTests(unittest.TestCase):
                 os.environ.pop("GIT_DIR", None)
                 self.assertEqual(get_git_dir(rel_wt), rel_target.resolve())
 
-
-class AutoCliTests(unittest.TestCase):
-    def test_auto_status_stop_resume_and_corrupt_state_through_cli(self) -> None:
-        from ai_guard.core.state import AutoState, AutoTaskRecord, auto_state_path, save_auto_state
-
+    def test_pre_edit_hook_with_autonomy_enabled_avoids_git_subprocess(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            _init_git_repo(root)
-            subprocess.run(
-                ["git", "config", "user.name", "Test User"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            subprocess.run(
-                ["git", "config", "user.email", "test@example.com"],
-                cwd=root,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            _write_blueprint(root, {"engine": ">=0.1.6,<0.2"})
-
-            # Disabled: status succeeds, resume fails with fix:
-            code, stdout, stderr = _run_in_dir(root, ["auto", "status"])
-            self.assertEqual(code, cli.EXIT_OK)
-            self.assertEqual(stderr, "")
-            self.assertIn("enabled: false", stdout)
-
-            code, stdout, stderr = _run_in_dir(root, ["auto", "resume"])
-            self.assertEqual(code, cli.EXIT_FAIL)
-            self.assertEqual(stdout, "")
-            self.assertIn("autonomy is disabled", stderr)
-            self.assertIn("fix:", stderr)
-
-            # Enable autonomy and exercise stop + resume
+            root = _init_hook_repo(Path(tmp))
             _write_blueprint(
                 root,
                 {
                     "engine": ">=0.1.6,<0.2",
-                    "autonomy": {"enabled": True},
+                    "protected_files": ["pyproject.toml"],
+                    "autonomy": {"enabled": True, "backlog": "docs/BACKLOG.md"},
                 },
             )
-            save_auto_state(
-                root,
-                AutoState(
-                    active=True,
-                    run_id="cli-run",
-                    tasks={"docs/specs/feat.md": AutoTaskRecord(status="needs_human")},
-                ),
-            )
-
-            code, stdout, stderr = _run_in_dir(
-                root, ["auto", "stop", "--reason", "cli halt"]
-            )
+            save_auto_state(root, AutoState(active=True, run_id="hook-run"))
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs" / "BACKLOG.md").write_text("- [ ] docs/specs/a.md\n", encoding="utf-8")
+            payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(root),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(root / "docs" / "BACKLOG.md")},
+            }
+            with mock.patch(
+                "subprocess.run", side_effect=AssertionError("unexpected subprocess")
+            ):
+                code, out, err = _run_hook_in_dir(
+                    root,
+                    ["hook", "claude", "pre-edit"],
+                    json.dumps(payload).encode("utf-8"),
+                )
             self.assertEqual(code, cli.EXIT_OK)
-            self.assertEqual(stderr, "")
-            self.assertIn("cli halt", stdout)
-
-            code, stdout, stderr = _run_in_dir(
-                root, ["auto", "resume", "--spec", "docs/specs/feat.md"]
+            self.assertEqual(err, "")
+            self.assertEqual(
+                json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny"
             )
-            self.assertEqual(code, cli.EXIT_OK)
-            self.assertEqual(stderr, "")
-            self.assertIn("reset docs/specs/feat.md to pending", stdout)
 
-            # Corrupt auto-state.json -> EXIT_CONFIG (3) on status and resume
-            auto_state_path(root).write_text("{corrupt", encoding="utf-8")
-            code, _stdout, stderr = _run_in_dir(root, ["auto", "status"])
-            self.assertEqual(code, cli.EXIT_CONFIG)
-            self.assertIn("ai-guard auto stop", stderr)
+
+class AutoCliTests(unittest.TestCase):
+    def test_auto_start_next_status_stop_resume_and_corrupt_state_through_cli(self) -> None:
+        from ai_guard.core.state import AutoState, AutoTaskRecord, auto_state_path, save_auto_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_git_repo(root)
+                subprocess.run(
+                    ["git", "config", "user.name", "Test User"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    ["git", "config", "user.email", "test@example.com"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                _write_blueprint(root, {"engine": ">=0.1.6,<0.2"})
+
+                # Disabled: status succeeds, start/next/resume fail with fix:
+                code, stdout, stderr = _run_in_dir(root, ["auto", "status"])
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(stderr, "")
+                self.assertIn("enabled: false", stdout)
+
+                for subcmd in ("start", "next", "resume"):
+                    code, stdout, stderr = _run_in_dir(root, ["auto", subcmd])
+                    self.assertEqual(code, cli.EXIT_FAIL)
+                    self.assertEqual(stdout, "")
+                    self.assertIn("autonomy is disabled", stderr)
+                    self.assertIn("fix:", stderr)
+
+                # Enable autonomy: missing backlog returns EXIT_CONFIG (3)
+                _write_blueprint(
+                    root,
+                    {
+                        "engine": ">=0.1.6,<0.2",
+                        "autonomy": {
+                            "enabled": True,
+                            "executor": "anthropic/claude-sonnet-4",
+                            "reviewers": {"openai/gpt-5": ["codex", "exec"]},
+                        },
+                    },
+                )
+                (root / "docs" / "specs").mkdir(parents=True)
+                (root / "docs" / "specs" / "feat.md").write_text(
+                    "---\nstatus: APPROVED\ntier: 2\ntouch:\n  - +src/feat.py\n---\n# Feat\n",
+                    encoding="utf-8",
+                )
+                (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+                subprocess.run(
+                    ["git", "add", "-A"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    ["git", "commit", "-m", "blueprint and spec"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+                code, _stdout, stderr = _run_in_dir(root, ["auto", "start"])
+                self.assertEqual(code, cli.EXIT_CONFIG)
+                self.assertIn("BACKLOG.md", stderr)
+
+                # Add valid backlog and commit, then run auto start + auto next
+                (root / "docs" / "BACKLOG.md").write_text(
+                    "- [ ] docs/specs/feat.md\n", encoding="utf-8"
+                )
+                subprocess.run(
+                    ["git", "add", "docs/BACKLOG.md"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    ["git", "commit", "-m", "add backlog"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+                code, stdout, stderr = _run_in_dir(
+                    root, ["auto", "start", "--executor", "anthropic/claude-sonnet-4"]
+                )
+                self.assertEqual(code, cli.EXIT_OK, stderr)
+                self.assertIn("Started autonomous session", stdout)
+
+                code, stdout, stderr = _run_in_dir(root, ["auto", "next"])
+                self.assertEqual(code, cli.EXIT_OK, stderr)
+                self.assertIn("Started autonomous task", stdout)
+                self.assertIn("worktree:", stdout)
+
+                code, stdout, stderr = _run_in_dir(root, ["auto", "status"])
+                self.assertEqual(code, cli.EXIT_OK, stderr)
+                self.assertIn("- docs/specs/feat.md: in_progress", stdout)
+
+                # Exercise stop + resume with needs_human reset
+                save_auto_state(
+                    root,
+                    AutoState(
+                        active=True,
+                        run_id="cli-run",
+                        tasks={"docs/specs/feat.md": AutoTaskRecord(status="needs_human")},
+                    ),
+                )
+
+                code, stdout, stderr = _run_in_dir(
+                    root, ["auto", "stop", "--reason", "cli halt"]
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(stderr, "")
+                self.assertIn("cli halt", stdout)
+
+                code, stdout, stderr = _run_in_dir(
+                    root, ["auto", "resume", "--spec", "docs/specs/feat.md"]
+                )
+                self.assertEqual(code, cli.EXIT_OK)
+                self.assertEqual(stderr, "")
+                self.assertIn("reset docs/specs/feat.md to pending", stdout)
+
+                # Corrupt auto-state.json -> EXIT_CONFIG (3) on status
+                auto_state_path(root).write_text("{corrupt", encoding="utf-8")
+                code, _stdout, stderr = _run_in_dir(root, ["auto", "status"])
+                self.assertEqual(code, cli.EXIT_CONFIG)
+                self.assertIn("ai-guard auto stop", stderr)
+            finally:
+                for dirpath, _dirnames, filenames in os.walk(base):
+                    for name in filenames:
+                        try:
+                            os.chmod(Path(dirpath) / name, 0o644)
+                        except OSError:
+                            pass
 
 
 if __name__ == "__main__":

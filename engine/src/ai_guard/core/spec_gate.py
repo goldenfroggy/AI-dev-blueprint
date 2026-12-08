@@ -354,10 +354,17 @@ def pre_edit_decision(
     *,
     path_exists: bool,
     extra_protected: Sequence[str] = (),
+    auto_active: bool = False,
 ) -> PreEditDecision:
     """Evaluate PreEdit rules for the current phase, lock state, and touch scope."""
     norm = normalize_path(path)
     if state.phase == "review":
+        if state.auto:
+            return PreEditDecision(
+                "deny",
+                "autonomous review phase: .verify/REVIEW.md is engine-written; "
+                "run 'ai-guard auto review' or 'ai-guard task resume'.",
+            )
         if norm == _REVIEW_FILE_PATH:
             return PreEditDecision("neutral")
         return PreEditDecision(
@@ -373,6 +380,12 @@ def pre_edit_decision(
         )
 
     if not state.unlocked:
+        if policy.autonomy.enabled and auto_active and norm == normalize_path(policy.autonomy.backlog):
+            return PreEditDecision(
+                "deny",
+                f"autonomous backlog ({norm}) is locked during an active run; "
+                "run 'ai-guard auto stop' and 'ai-guard unlock' to edit.",
+            )
         protected_patterns = get_protected_patterns(policy, extra_protected=extra_protected)
         exact_extra = {normalize_path(p) for p in extra_protected if normalize_path(p)}
         if norm in exact_extra or match_any(norm, protected_patterns):

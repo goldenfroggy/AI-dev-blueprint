@@ -149,6 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     auto = subparsers.add_parser("auto")
     auto_sub = auto.add_subparsers(dest="auto_command", required=True)
+    auto_start_parser = auto_sub.add_parser("start")
+    auto_start_parser.add_argument("--executor", metavar="VENDOR/MODEL")
+    auto_sub.add_parser("next")
     auto_sub.add_parser("status")
     auto_stop_parser = auto_sub.add_parser("stop")
     auto_stop_parser.add_argument("--reason", metavar="TEXT")
@@ -605,10 +608,20 @@ def _dispatch(
             return EXIT_FAIL
 
         if args.command == "auto":
-            from ai_guard.core.autonomy import auto_resume, auto_status, auto_stop
+            from ai_guard.core.autonomy import (
+                auto_next,
+                auto_resume,
+                auto_start,
+                auto_status,
+                auto_stop,
+            )
 
             assert repo_root is not None and policy is not None
-            if args.auto_command == "status":
+            if args.auto_command == "start":
+                auto_res = auto_start(repo_root, policy, executor=args.executor)
+            elif args.auto_command == "next":
+                auto_res = auto_next(repo_root, policy)
+            elif args.auto_command == "status":
                 auto_res = auto_status(repo_root, policy)
             elif args.auto_command == "stop":
                 auto_res = auto_stop(repo_root, reason=args.reason)
