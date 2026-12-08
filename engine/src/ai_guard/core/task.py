@@ -105,17 +105,23 @@ def _worktrees_container(main_root: Path) -> Path:
     return resolved.parent / f"{resolved.name}-worktrees"
 
 
-def _resolve_worktree_allocation(main_root: Path, base_id: str) -> tuple[str, str, Path]:
+def resolve_worktree_allocation(
+    main_root: Path,
+    base_id: str,
+    *,
+    branch_prefix: str = "task/",
+) -> tuple[str, str, Path]:
+    """Allocate a non-colliding task_id, branch name, and sibling worktree path."""
     container = _worktrees_container(main_root)
     candidate_id = base_id
     counter = 2
     while (
-        branch_exists(main_root, f"task/{candidate_id}")
+        branch_exists(main_root, f"{branch_prefix}{candidate_id}")
         or (container / candidate_id).exists()
     ):
         candidate_id = f"{base_id}-{counter}"
         counter += 1
-    return candidate_id, f"task/{candidate_id}", container / candidate_id
+    return candidate_id, f"{branch_prefix}{candidate_id}", container / candidate_id
 
 
 def _try_remove_empty_container(wt_path: Path, main_root: Path) -> None:
@@ -296,7 +302,7 @@ def task_start(
         )
 
     main_root = repo_root.resolve()
-    task_id, branch, wt_path = _resolve_worktree_allocation(main_root, base_id)
+    task_id, branch, wt_path = resolve_worktree_allocation(main_root, base_id)
     wt_root = add_worktree(main_root, wt_path, branch, head_sha)
     try:
         lock_res = lock_repo(wt_root, policy)

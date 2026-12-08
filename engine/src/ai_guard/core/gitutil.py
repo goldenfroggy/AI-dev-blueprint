@@ -325,6 +325,25 @@ class WorktreeInfo:
 
 def get_git_common_dir(repo_root: Path) -> Path:
     """Return the resolved git common directory for repo_root."""
+    if "GIT_DIR" not in os.environ and "GIT_COMMON_DIR" not in os.environ:
+        dot_git = repo_root / ".git"
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if dot_git.is_file():
+            git_dir = get_git_dir(repo_root)
+            common_file = git_dir / "commondir"
+            if common_file.is_file():
+                try:
+                    raw_common = common_file.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                except (OSError, IndexError):
+                    raw_common = ""
+                if raw_common:
+                    target = Path(raw_common)
+                    if not target.is_absolute():
+                        target = git_dir / target
+                    if target.is_dir():
+                        return target.resolve()
+
     result = run_git(["rev-parse", "--git-common-dir"], cwd=repo_root)
     raw = result.stdout.strip()
     if not raw:

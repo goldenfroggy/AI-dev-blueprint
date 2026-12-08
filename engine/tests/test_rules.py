@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,7 +20,17 @@ from ai_guard.core.rules import (
     evaluate_stop,
 )
 from ai_guard.core.spec_gate import compute_file_sha256
-from ai_guard.core.state import TaskState, save_state
+from ai_guard.core.state import (
+    AutoState,
+    AutoTaskRecord,
+    TaskState,
+    clear_auto_stop,
+    is_auto_stop_set,
+    load_auto_state,
+    save_auto_state,
+    save_state,
+    write_auto_stop,
+)
 from ai_guard.core.verify import CheckRunResult, write_report
 
 
@@ -194,6 +205,11 @@ class PreShellRulesTests(unittest.TestCase):
             "ai-guard unlock",
             "ai-guard task start docs/specs/a.md",
             "ai-guard task done",
+            "ai-guard auto start",
+            "ai-guard auto start --executor anthropic/claude-sonnet-4",
+            "ai-guard auto resume",
+            "ai-guard auto resume --spec docs/specs/a.md",
+            "echo ok && ai-guard auto start",
             "git commit -m 'msg'",
             "git push origin main",
             "echo ok && git push",
@@ -205,6 +221,20 @@ class PreShellRulesTests(unittest.TestCase):
                 )
                 self.assertEqual(ask_dec.action, "ask")
                 self.assertIn("human", ask_dec.reason.lower())
+
+        for cmd in (
+            "ai-guard auto next",
+            "ai-guard auto review",
+            "ai-guard auto ship",
+            "ai-guard auto status",
+            "ai-guard auto stop",
+        ):
+            with self.subTest(cmd=cmd):
+                neutral_dec = evaluate_pre_shell(
+                    Event(kind="PreShell", repo_root="/repo", command=cmd),
+                    policy,
+                )
+                self.assertEqual(neutral_dec.action, "neutral")
 
 
 class PreEditRulesTests(unittest.TestCase):
@@ -310,6 +340,100 @@ class PreEditRulesTests(unittest.TestCase):
             self.assertEqual(review_code_dec.action, "deny")
             self.assertIn("ai-guard task resume", review_code_dec.reason)
 
+            # Autonomous review phase denies editing .verify/REVIEW.md
+            save_state(
+                root,
+                TaskState(
+                    phase="review",
+                    task_id="feat",
+                    tier=2,
+                    spec=spec_rel,
+                    base=base_sha,
+                    auto=True,
+                ),
+            )
+            auto_review_dec = evaluate_pre_edit(
+                Event(kind="PreEdit", repo_root=str(root), paths=(".verify/REVIEW.md",)),
+                policy,
+            )
+            self.assertEqual(auto_review_dec.action, "deny")
+            self.assertIn("ai-guard auto review", auto_review_dec.reason)
+
+    def test_pre_edit_backlog_locked_only_during_active_autonomous_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp))
+            (root / "docs" / "BACKLOG.md").write_text("- [ ] docs/specs/feat.md\n", encoding="utf-8")
+
+            disabled_policy = parse_policy(
+                {
+                    "schema_version": 1,
+                    "engine": ">=0.1.6,<0.2",
+                    "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+                    "stacks": ["python"],
+                    "harnesses": ["claude"],
+                    "protected_files": [".blueprint.json"],
+                    "autonomy": {"enabled": False, "backlog": "docs/BACKLOG.md"},
+                }
+            )
+            self.assertEqual(
+                evaluate_pre_edit(
+                    Event(kind="PreEdit", repo_root=str(root), paths=("docs/BACKLOG.md",)),
+                    disabled_policy,
+                ).action,
+                "neutral",
+            )
+
+            enabled_policy = parse_policy(
+                {
+                    "schema_version": 1,
+                    "engine": ">=0.1.6,<0.2",
+                    "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+                    "stacks": ["python"],
+                    "harnesses": ["claude"],
+                    "protected_files": [".blueprint.json"],
+                    "autonomy": {"enabled": True, "backlog": "docs/BACKLOG.md"},
+                }
+            )
+            # Inactive session -> editable
+            self.assertEqual(
+                evaluate_pre_edit(
+                    Event(kind="PreEdit", repo_root=str(root), paths=("docs/BACKLOG.md",)),
+                    enabled_policy,
+                ).action,
+                "neutral",
+            )
+
+            # Active session + locked -> denied
+            save_auto_state(root, AutoState(active=True, run_id="r1"))
+            denied = evaluate_pre_edit(
+                Event(kind="PreEdit", repo_root=str(root), paths=("docs/BACKLOG.md",)),
+                enabled_policy,
+            )
+            self.assertEqual(denied.action, "deny")
+            self.assertIn("ai-guard auto stop", denied.reason)
+            self.assertIn("ai-guard unlock", denied.reason)
+
+            # Stopped via AUTO_STOP -> editable
+            write_auto_stop(root, "paused")
+            self.assertEqual(
+                evaluate_pre_edit(
+                    Event(kind="PreEdit", repo_root=str(root), paths=("docs/BACKLOG.md",)),
+                    enabled_policy,
+                ).action,
+                "neutral",
+            )
+            clear_auto_stop(root)
+
+            # Unlocked -> editable even while active
+            save_state(root, TaskState(unlocked=True))
+            self.assertEqual(
+                evaluate_pre_edit(
+                    Event(kind="PreEdit", repo_root=str(root), paths=("docs/BACKLOG.md",)),
+                    enabled_policy,
+                ).action,
+                "neutral",
+            )
+
 
 class PostEditAndStopRulesTests(unittest.TestCase):
     def test_post_edit_scans_tracked_untracked_allow_and_non_source(self) -> None:
@@ -397,6 +521,244 @@ class PostEditAndStopRulesTests(unittest.TestCase):
             )
             self.assertEqual(loop_dec.action, "neutral")
             self.assertEqual(len(warnings), 1)
+
+    def test_autonomous_stop_loop_guidance_budgets_and_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_repo(Path(tmp).resolve())
+            spec_rel = "docs/specs/feat.md"
+            (root / spec_rel).write_text(
+                "---\nstatus: APPROVED\ntier: 2\ntouch:\n  - src/app.py\n---\n# Feat\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "BACKLOG.md").write_text(f"- [ ] {spec_rel}\n", encoding="utf-8")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "add spec and backlog")
+            base_sha = _git(root, "rev-parse", "HEAD")
+
+            auto_policy = parse_policy(
+                {
+                    "schema_version": 1,
+                    "engine": ">=0.1.6,<0.2",
+                    "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+                    "stacks": ["python"],
+                    "harnesses": ["claude"],
+                    "protected_files": [".blueprint.json"],
+                    "autonomy": {
+                        "enabled": True,
+                        "executor": "anthropic/claude-sonnet-4",
+                        "reviewers": {"openai/gpt-5": ["codex", "exec"]},
+                        "review_gates": ["local"],
+                        "budgets": {
+                            "max_task_iterations": 4,
+                            "max_task_minutes": 45,
+                            "max_task_consecutive_failures": 3,
+                            "max_run_tasks": 5,
+                            "max_run_minutes": 180,
+                            "max_run_consecutive_failures": 2,
+                        },
+                        "notifications": {"pr_comment": False, "issue_on_stuck": False},
+                    },
+                }
+            )
+
+            # Inactive session preserves S4 idle behavior
+            self.assertEqual(
+                evaluate_stop(Event(kind="Stop", repo_root=str(root)), auto_policy).action,
+                "neutral",
+            )
+
+            t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+            save_auto_state(
+                root,
+                AutoState(
+                    active=True,
+                    run_id="r-stop",
+                    run_started=t0.isoformat(),
+                    executor="anthropic/claude-sonnet-4",
+                ),
+            )
+
+            # Idle with ready backlog -> deny prompting auto next
+            idle_next = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)), auto_policy, now=t0
+            )
+            self.assertEqual(idle_next.action, "deny")
+            self.assertIn("ai-guard auto next", idle_next.reason)
+
+            # Loop guard -> neutral with warning
+            lg_warnings: list[str] = []
+            lg_dec = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root), loop_guard=True),
+                auto_policy,
+                warn=lg_warnings.append,
+                now=t0,
+            )
+            self.assertEqual(lg_dec.action, "neutral")
+            self.assertEqual(len(lg_warnings), 1)
+
+            # Active auto task in execute phase: missing REPORT -> verify + auto review
+            save_state(
+                root,
+                TaskState(
+                    phase="execute",
+                    task_id="t1",
+                    tier=2,
+                    spec=spec_rel,
+                    spec_sha256=compute_file_sha256(root / spec_rel),
+                    base=base_sha,
+                    executor="anthropic/claude-sonnet-4",
+                    started=t0.isoformat(),
+                    auto=True,
+                ),
+            )
+            save_auto_state(
+                root,
+                AutoState(
+                    active=True,
+                    run_id="r-stop",
+                    run_started=t0.isoformat(),
+                    active_task_id="t1",
+                    active_spec=spec_rel,
+                    active_worktree=str(root),
+                    active_branch="ai/t1",
+                    tasks={
+                        spec_rel: AutoTaskRecord(
+                            status="in_progress",
+                            task_id="t1",
+                            branch="ai/t1",
+                            worktree=str(root),
+                            started=t0.isoformat(),
+                            iterations=0,
+                        )
+                    },
+                ),
+            )
+            exec_missing = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)), auto_policy, now=t0
+            )
+            self.assertEqual(exec_missing.action, "deny")
+            self.assertIn("ai-guard verify", exec_missing.reason)
+            self.assertIn("ai-guard auto review", exec_missing.reason)
+            self.assertEqual(load_auto_state(root).tasks[spec_rel].iterations, 1)
+
+            # Fresh REPORT -> deny prompting auto review
+            fp = compute_tree_fingerprint(root)
+            write_report(
+                root,
+                engine_version="0.1.6.dev0",
+                head=fp.head,
+                fingerprint=fp.fingerprint,
+                task="t1",
+                tier="2",
+                results=[
+                    CheckRunResult(
+                        name="pytest",
+                        argv=("pytest",),
+                        returncode=0,
+                        seconds=0.1,
+                        output_tail=(),
+                    )
+                ],
+            )
+            exec_fresh = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)), auto_policy, now=t0
+            )
+            self.assertEqual(exec_fresh.action, "deny")
+            self.assertIn("ai-guard auto review", exec_fresh.reason)
+            self.assertNotIn("ai-guard verify", exec_fresh.reason)
+
+            # Review phase with passing REVIEW.md -> deny prompting auto ship
+            save_state(
+                root,
+                TaskState(
+                    phase="review",
+                    task_id="t1",
+                    tier=2,
+                    spec=spec_rel,
+                    spec_sha256=compute_file_sha256(root / spec_rel),
+                    base=base_sha,
+                    executor="anthropic/claude-sonnet-4",
+                    started=t0.isoformat(),
+                    auto=True,
+                ),
+            )
+            (root / ".verify" / "REVIEW.md").write_text(
+                f"---\nverdict: pass\nreviewer: openai/gpt-5\ndiff_sha256: {fp.fingerprint}\n---\n## Findings\nNone.\n",
+                encoding="utf-8",
+            )
+            rev_pass = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)), auto_policy, now=t0
+            )
+            self.assertEqual(rev_pass.action, "deny")
+            self.assertIn("ai-guard auto ship", rev_pass.reason)
+            self.assertEqual(load_auto_state(root).tasks[spec_rel].iterations, 3)
+
+            # Iteration 4 succeeds; iteration 5 exceeds max_task_iterations=4 -> parks stuck + neutral
+            rev_pass_4 = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)), auto_policy, now=t0
+            )
+            self.assertEqual(rev_pass_4.action, "deny")
+            park_warnings: list[str] = []
+            over_budget = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)),
+                auto_policy,
+                warn=park_warnings.append,
+                now=t0,
+            )
+            self.assertEqual(over_budget.action, "neutral")
+            self.assertTrue(any("stuck" in w for w in park_warnings))
+            parked_state = load_auto_state(root)
+            self.assertEqual(parked_state.tasks[spec_rel].status, "stuck")
+            self.assertIsNone(parked_state.active_spec)
+
+            # Stuck remaining task with idle state -> allows stop with warning (no infinite loop)
+            save_state(root, TaskState(phase="idle"))
+            stuck_warnings: list[str] = []
+            stuck_idle = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)),
+                auto_policy,
+                warn=stuck_warnings.append,
+                now=t0,
+            )
+            self.assertEqual(stuck_idle.action, "neutral")
+            self.assertTrue(any("human action" in w for w in stuck_warnings))
+
+            # Queue complete -> sets active=False and returns neutral
+            save_auto_state(
+                root,
+                AutoState(
+                    active=True,
+                    run_id="r-stop",
+                    run_started=t0.isoformat(),
+                    tasks={spec_rel: AutoTaskRecord(status="done")},
+                ),
+            )
+            complete_dec = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)), auto_policy, now=t0
+            )
+            self.assertEqual(complete_dec.action, "neutral")
+            self.assertFalse(load_auto_state(root).active)
+
+            # Run budget exhaustion -> AUTO_STOP + neutral
+            save_auto_state(
+                root,
+                AutoState(
+                    active=True,
+                    run_id="r-stop2",
+                    run_started=t0.isoformat(),
+                    run_tasks_completed=5,
+                ),
+            )
+            budget_warnings: list[str] = []
+            run_budget_dec = evaluate_stop(
+                Event(kind="Stop", repo_root=str(root)),
+                auto_policy,
+                warn=budget_warnings.append,
+                now=t0 + timedelta(minutes=1),
+            )
+            self.assertEqual(run_budget_dec.action, "neutral")
+            self.assertTrue(is_auto_stop_set(root))
+            self.assertTrue(load_auto_state(root).stopped)
 
 
 class FailurePolicyTests(unittest.TestCase):
