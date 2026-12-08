@@ -1787,7 +1787,7 @@ class AutoCliTests(unittest.TestCase):
                 self.assertEqual(stderr, "")
                 self.assertIn("enabled: false", stdout)
 
-                for subcmd in ("start", "next", "review", "resume"):
+                for subcmd in ("start", "next", "review", "ship", "resume"):
                     code, stdout, stderr = _run_in_dir(root, ["auto", subcmd])
                     self.assertEqual(code, cli.EXIT_FAIL)
                     self.assertEqual(stdout, "")
@@ -1944,6 +1944,198 @@ class AutoCliTests(unittest.TestCase):
                 code, _stdout, stderr = _run_in_dir(root, ["auto", "status"])
                 self.assertEqual(code, cli.EXIT_CONFIG)
                 self.assertIn("ai-guard auto stop", stderr)
+            finally:
+                for dirpath, _dirnames, filenames in os.walk(base):
+                    for name in filenames:
+                        try:
+                            os.chmod(Path(dirpath) / name, 0o644)
+                        except OSError:
+                            pass
+
+    def test_check_pre_push_cli_validation_and_exit_codes(self) -> None:
+        from ai_guard.core.gitutil import ZERO_SHA, get_head_sha
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(
+                Path(tmp),
+                blueprint_overrides={"engine": ">=0.1.6,<0.2", "autonomy": {"enabled": False}},
+            )
+            c1 = get_head_sha(root)
+            assert c1 is not None
+
+            # Usage errors: stray args on --working or >2 args on --pre-push
+            code, _out, err = _run_in_dir(root, ["check", "--working", "origin"])
+            self.assertEqual(code, cli.EXIT_USAGE)
+            self.assertIn("--pre-push", err)
+
+            code, _out, err = _run_in_dir(root, ["check", "--pre-push", "a", "b", "c"])
+            self.assertEqual(code, cli.EXIT_USAGE)
+            self.assertIn("at most 2", err)
+
+            # Disabled autonomy -> exit 0 even for base push
+            code, out, err = _run_hook_in_dir(
+                root,
+                ["check", "--pre-push", "origin", "https://example.com/repo.git"],
+                f"refs/heads/main {c1} refs/heads/main {ZERO_SHA}\n".encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+
+            # Enabled autonomy -> blocks base/tag/delete, allows ai/*, unlocked emits notice exit 0
+            _write_blueprint(
+                root,
+                {
+                    "engine": ">=0.1.6,<0.2",
+                    "autonomy": {"enabled": True, "base": "main", "branch_prefix": "ai/"},
+                },
+            )
+            for ref in ("refs/heads/main", "refs/tags/v0.1.0"):
+                code, out, _err = _run_hook_in_dir(
+                    root,
+                    ["check", "--pre-push", "origin", "https://example.com/repo.git"],
+                    f"{ref} {c1} {ref} {ZERO_SHA}\n".encode("utf-8"),
+                )
+                self.assertEqual(code, cli.EXIT_FAIL)
+                self.assertIn("fix:", out)
+
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["check", "--pre-push", "origin", "https://example.com/repo.git"],
+                f"(delete) {ZERO_SHA} refs/heads/ai/t1 {c1}\n".encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("fix:", out)
+
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["check", "--pre-push", "origin", "https://example.com/repo.git"],
+                f"refs/heads/ai/t1 {c1} refs/heads/ai/t1 {ZERO_SHA}\n".encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK, out)
+
+            save_state(root, TaskState(unlocked=True))
+            code, out, _err = _run_hook_in_dir(
+                root,
+                ["check", "--pre-push", "origin", "https://example.com/repo.git"],
+                f"refs/heads/main {c1} refs/heads/main {ZERO_SHA}\n".encode("utf-8"),
+            )
+            self.assertEqual(code, cli.EXIT_OK)
+            self.assertIn("notice", out)
+
+    def test_auto_ship_through_cli_with_bare_remote_and_fake_gh(self) -> None:
+        import shutil
+        from ai_guard.core.fingerprint import compute_tree_fingerprint
+        from ai_guard.core.state import load_auto_state, load_state
+        from ai_guard.core.verify import CheckRunResult, write_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            remote = base / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            root = base / "repo"
+            try:
+                _init_hook_repo(
+                    root,
+                    blueprint_overrides={
+                        "engine": ">=0.1.6,<0.2",
+                        "stacks": [],
+                        "harnesses": [],
+                        "autonomy": {
+                            "enabled": True,
+                            "executor": "anthropic/claude-sonnet-4",
+                            "review_gates": ["ci"],
+                            "merge": "auto",
+                            "notifications": {"pr_comment": True, "issue_on_stuck": False},
+                        },
+                    },
+                )
+                subprocess.run(["git", "branch", "-M", "main"], cwd=root, check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "config", "core.hooksPath", ".githooks"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "remote", "add", "origin", str(remote)],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                )
+                (root / "docs" / "specs").mkdir(parents=True)
+                (root / "docs" / "specs" / "feat.md").write_text(
+                    "---\nstatus: APPROVED\ntier: 2\ntouch:\n  - +src/feat.py\n---\n# CLI Ship Spec\n",
+                    encoding="utf-8",
+                )
+                (root / "docs" / "BACKLOG.md").write_text("- [ ] docs/specs/feat.md\n", encoding="utf-8")
+                subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "backlog"], cwd=root, check=True, capture_output=True)
+                subprocess.run(["git", "push", "-u", "origin", "main"], cwd=root, check=True, capture_output=True)
+
+                code, _out, err = _run_in_dir(root, ["auto", "start"])
+                self.assertEqual(code, cli.EXIT_OK, err)
+                code, _out, err = _run_in_dir(root, ["auto", "next"])
+                self.assertEqual(code, cli.EXIT_OK, err)
+
+                wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+                (wt_root / "src").mkdir(exist_ok=True)
+                (wt_root / "src" / "feat.py").write_text("def cli_ship() -> int:\n    return 1\n", encoding="utf-8")
+                fp = compute_tree_fingerprint(wt_root)
+                write_report(
+                    wt_root,
+                    engine_version=__version__,
+                    head=fp.head,
+                    fingerprint=fp.fingerprint,
+                    task=load_state(wt_root).task_id or "t1",
+                    tier="2",
+                    results=[CheckRunResult(name="noop", argv=("noop",), returncode=0, seconds=0.0, output_tail=())],
+                )
+
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _gh_which(name: str) -> str | None:
+                    return "/usr/bin/gh" if name == "gh" else real_which(name)
+
+                def _fake_gh_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        argv = [str(x) for x in cmd]
+                        if argv[1:3] == ["pr", "create"]:
+                            return subprocess.CompletedProcess(
+                                args=argv,
+                                returncode=0,
+                                stdout="https://github.com/OWNER/REPO/pull/202\n",
+                                stderr="",
+                            )
+                        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch("shutil.which", side_effect=_gh_which),
+                    mock.patch("subprocess.run", side_effect=_fake_gh_run),
+                ):
+                    code, out, _err = _run_in_dir(wt_root, ["auto", "ship"])
+
+                self.assertEqual(code, cli.EXIT_OK, out)
+                self.assertIn("https://github.com/OWNER/REPO/pull/202", out)
+                final_auto = load_auto_state(root)
+                rec = final_auto.tasks["docs/specs/feat.md"]
+                self.assertEqual(rec.status, "done")
+                self.assertEqual(rec.pr_url, "https://github.com/OWNER/REPO/pull/202")
+                msg = subprocess.run(
+                    ["git", "log", "-1", "--format=%B", f"refs/heads/{branch}"],
+                    cwd=remote,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                self.assertIn("AI-Reviewer: ci-pending", msg)
+                self.assertIn(f"AI-Fingerprint: {fp.fingerprint}", msg)
             finally:
                 for dirpath, _dirnames, filenames in os.walk(base):
                     for name in filenames:

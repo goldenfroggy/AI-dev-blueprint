@@ -10,14 +10,16 @@ from pathlib import Path
 from typing import Literal
 
 from ai_guard.core.gitutil import (
+    ZERO_SHA,
     get_git_config,
     git_diff,
     has_head,
+    is_ancestor,
     list_untracked_files,
 )
 from ai_guard.core.globs import match_any, match_glob, normalize_path
 from ai_guard.core.policy import POLICY_FILENAME, AllowRule, Policy, PolicyError
-from ai_guard.core.state import load_state
+from ai_guard.core.state import TaskState, load_state
 
 DiffMode = Literal["working", "staged", "range"]
 FileStatus = Literal["added", "modified", "deleted"]
@@ -680,6 +682,137 @@ def check_repo(
 
     if mode in ("working", "staged"):
         findings.extend(check_hooks_path(repo_root))
+
+    return tuple(findings)
+
+
+@dataclass(frozen=True, slots=True)
+class PrePushRefUpdate:
+    """Single ref update line parsed from git pre-push stdin."""
+
+    local_ref: str
+    local_sha: str
+    remote_ref: str
+    remote_sha: str
+
+
+def check_pre_push(
+    repo_root: Path,
+    policy: Policy,
+    stdin_text: str,
+    *,
+    remote_name: str | None = None,
+    remote_url: str | None = None,
+    state: TaskState | None = None,
+) -> tuple[Finding, ...]:
+    """Validate git pre-push ref updates when autonomous mode is enabled."""
+    _ = remote_name, remote_url
+    if not policy.autonomy.enabled:
+        return ()
+
+    active_state = load_state(repo_root) if state is None else state
+    if active_state.unlocked:
+        return (
+            Finding(
+                rule="pre-push",
+                message="pre-push guardrails bypassed because repository is unlocked for human maintenance/release",
+                notice=True,
+            ),
+        )
+
+    base_ref = f"refs/heads/{policy.autonomy.base}"
+    prefix_ref = f"refs/heads/{policy.autonomy.branch_prefix}"
+    findings: list[Finding] = []
+
+    for raw_line in stdin_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) != 4:
+            findings.append(
+                Finding(
+                    rule="pre-push-format",
+                    message=f"malformed pre-push line: {line!r}",
+                    hint="Pass git pre-push stdin lines '<local_ref> <local_sha> <remote_ref> <remote_sha>'.",
+                )
+            )
+            continue
+
+        update = PrePushRefUpdate(*parts)
+        if update.local_sha == ZERO_SHA or update.local_ref == "(delete)":
+            findings.append(
+                Finding(
+                    rule="pre-push-delete",
+                    message=f"remote deletion of {update.remote_ref} is blocked",
+                    path=update.remote_ref,
+                    hint="Ask a human to run 'ai-guard unlock' before deleting remote refs, then run 'ai-guard lock'.",
+                )
+            )
+            continue
+
+        if update.remote_ref.startswith("refs/tags/") or update.local_ref.startswith("refs/tags/"):
+            findings.append(
+                Finding(
+                    rule="pre-push-tag",
+                    message=f"tag push ({update.remote_ref}) is blocked",
+                    path=update.remote_ref,
+                    hint="Ask a human to run 'ai-guard unlock' before pushing release tags, then run 'ai-guard lock'.",
+                )
+            )
+            continue
+
+        is_base = update.remote_ref == base_ref
+        if is_base:
+            findings.append(
+                Finding(
+                    rule="pre-push-base",
+                    message=f"direct push to base branch {policy.autonomy.base!r} ({update.remote_ref}) is blocked",
+                    path=update.remote_ref,
+                    hint=(
+                        f"Push a '{policy.autonomy.branch_prefix}<task_id>' branch via "
+                        "'ai-guard auto ship' and merge by PR (or run 'ai-guard unlock' for human maintenance)."
+                    ),
+                )
+            )
+
+        if update.remote_sha != ZERO_SHA and not is_ancestor(
+            repo_root, update.remote_sha, update.local_sha
+        ):
+            findings.append(
+                Finding(
+                    rule="pre-push-force",
+                    message=(
+                        f"non-fast-forward push to {update.remote_ref} "
+                        f"({update.remote_sha[:12]} -> {update.local_sha[:12]}) is blocked"
+                    ),
+                    path=update.remote_ref,
+                    hint=(
+                        "Rebase cleanly and push via 'ai-guard auto ship' without force-pushing "
+                        "(or ask a human to run 'ai-guard unlock')."
+                    ),
+                )
+            )
+
+        if (
+            active_state.auto
+            and not is_base
+            and update.remote_ref.startswith("refs/heads/")
+            and not update.remote_ref.startswith(prefix_ref)
+        ):
+            findings.append(
+                Finding(
+                    rule="pre-push-prefix",
+                    message=(
+                        f"autonomous push to {update.remote_ref} must use prefix {prefix_ref!r}"
+                    ),
+                    path=update.remote_ref,
+                    hint=(
+                        f"Run 'ai-guard auto ship' from the managed "
+                        f"'{policy.autonomy.branch_prefix}<task_id>' worktree."
+                    ),
+                )
+            )
 
     return tuple(findings)
 

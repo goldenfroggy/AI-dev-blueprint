@@ -21,6 +21,7 @@ from ai_guard.core.autonomy import (
     auto_next,
     auto_resume,
     auto_review,
+    auto_ship,
     auto_start,
     auto_status,
     auto_stop,
@@ -35,7 +36,8 @@ from ai_guard.core.autonomy import (
 from ai_guard.core.backlog import BacklogError
 from ai_guard.core.events import Event
 from ai_guard.core.fingerprint import compute_tree_fingerprint
-from ai_guard.core.gitutil import add_worktree, get_head_sha
+from ai_guard.core.gitutil import ZERO_SHA, add_worktree, get_head_sha
+from ai_guard.core.guardrails import check_pre_push, has_blocking_findings
 from ai_guard.core.policy import Policy, parse_policy
 from ai_guard.core.review import (
     ReviewError,
@@ -123,11 +125,14 @@ def _make_policy(
     harnesses: list[str] | None = None,
     protected_files: list[str] | None = None,
     budgets: dict[str, int] | None = None,
+    merge: str = "manual",
+    pr_comment: bool = True,
     issue_on_stuck: bool = False,
 ) -> Policy:
     autonomy_block: dict[str, object] = {
         "enabled": enabled,
         "backlog": backlog,
+        "merge": merge,
         "executor": executor,
         "review_gates": review_gates if review_gates is not None else ["local"],
         "reviewers": (
@@ -141,7 +146,7 @@ def _make_policy(
             "max_run_tasks": 4,
             "max_run_consecutive_failures": 2,
         },
-        "notifications": {"pr_comment": True, "issue_on_stuck": issue_on_stuck},
+        "notifications": {"pr_comment": pr_comment, "issue_on_stuck": issue_on_stuck},
     }
     return parse_policy(
         {
@@ -1363,6 +1368,581 @@ class AutoReviewTests(unittest.TestCase):
                 self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].status, "stuck")
             finally:
                 _make_writable_tree(base)
+
+
+def _setup_auto_ship_repo(
+    base: Path,
+    *,
+    merge: str = "auto",
+    pr_comment: bool = True,
+    issue_on_stuck: bool = True,
+    review_gates: list[str] | None = None,
+    reviewers: dict[str, list[str]] | None = None,
+    spec_title: str = "Feature Alpha",
+    touch: list[str] | None = None,
+) -> tuple[Path, Path, Path, Policy]:
+    remote = base / "remote.git"
+    _run_git(base, "init", "--bare", str(remote))
+    _run_git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+
+    root = base / "repo"
+    root.mkdir()
+    _init_repo(root)
+    _run_git(root, "branch", "-M", "main")
+    _run_git(root, "config", "core.hooksPath", ".githooks")
+    _run_git(root, "remote", "add", "origin", str(remote))
+
+    (root / "docs" / "specs").mkdir(parents=True, exist_ok=True)
+    touch_lines = "\n".join(f"  - {item}" for item in (touch or ["+src/feat.py"]))
+    (root / "docs" / "specs" / "feat.md").write_text(
+        f"---\nstatus: APPROVED\ntier: 2\ntouch:\n{touch_lines}\n---\n# {spec_title}\n",
+        encoding="utf-8",
+    )
+    (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (root / ".blueprint.json").write_text("{}\n", encoding="utf-8")
+    (root / "docs" / "BACKLOG.md").write_text("- [ ] docs/specs/feat.md\n", encoding="utf-8")
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "base.py").write_text("base = 1\n", encoding="utf-8")
+    _run_git(root, "add", "-A")
+    _run_git(root, "commit", "-m", "init repo")
+    _run_git(root, "push", "-u", "origin", "main")
+
+    policy = _make_policy(
+        enabled=True,
+        executor="anthropic/claude-sonnet-4",
+        harnesses=[],
+        reviewers=reviewers if reviewers is not None else {"openai/gpt-5": ["codex", "exec"]},
+        review_gates=review_gates if review_gates is not None else ["local"],
+        merge=merge,
+        pr_comment=pr_comment,
+        issue_on_stuck=issue_on_stuck,
+    )
+    t0 = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
+    start_res = auto_start(root, policy, now=t0)
+    assert start_res.passed, start_res.message
+    next_res = auto_next(root, policy, now=t0)
+    assert next_res.passed, next_res.message
+    wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
+    (wt_root / "src").mkdir(exist_ok=True)
+    (wt_root / "src" / "feat.py").write_text("def feat() -> int:\n    return 42\n", encoding="utf-8")
+    return remote, root, wt_root, policy
+
+
+def _pass_verify_runner(_argv: object, _cwd: Path) -> tuple[int, str]:
+    return 0, "ok"
+
+
+def _fail_verify_runner(_argv: object, _cwd: Path) -> tuple[int, str]:
+    return 1, "simulated test failure"
+
+
+class AutoShipTests(unittest.TestCase):
+    def test_auto_ship_preconditions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                _remote, root, wt_root, policy = _setup_auto_ship_repo(base)
+
+                disabled = auto_ship(wt_root, _make_policy(enabled=False))
+                self.assertFalse(disabled.passed)
+                self.assertEqual(disabled.message, AUTONOMY_DISABLED_MESSAGE)
+
+                not_wt = auto_ship(root, policy)
+                self.assertFalse(not_wt.passed)
+                self.assertIn("active autonomous worktree", not_wt.message)
+                self.assertIn("fix:", not_wt.message)
+
+                missing_rep = auto_ship(wt_root, policy)
+                self.assertFalse(missing_rep.passed)
+                self.assertIn("REPORT.md", missing_rep.message)
+                self.assertIn("fix:", missing_rep.message)
+
+                _write_fresh_report(wt_root)
+                missing_rev = auto_ship(wt_root, policy)
+                self.assertFalse(missing_rev.passed)
+                self.assertIn("REVIEW.md", missing_rev.message)
+                self.assertIn("fix:", missing_rev.message)
+
+                auto_stop(root, reason="halt")
+                stopped = auto_ship(wt_root, policy)
+                self.assertFalse(stopped.passed)
+                self.assertIn("stopped", stopped.message)
+                self.assertIn("fix:", stopped.message)
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_ship_happy_path_trailers_pr_merge_comment_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base, merge="auto", pr_comment=True
+                )
+                fp = _write_fresh_report(wt_root)
+                save_state(wt_root, replace(load_state(wt_root), phase="review"))
+                (wt_root / ".verify" / "REVIEW.md").write_text(
+                    f"---\nverdict: pass\nreviewer: openai/gpt-5\ndiff_sha256: {fp}\n---\n## Findings\nClean.\n",
+                    encoding="utf-8",
+                )
+                save_auto_state(
+                    root,
+                    replace(load_auto_state(root), run_consecutive_failures=1),
+                )
+
+                gh_calls: list[list[str]] = []
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _fake_which(name: str) -> str | None:
+                    if name == "gh":
+                        return "/usr/bin/gh"
+                    return real_which(name)
+
+                def _fake_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        argv = [str(x) for x in cmd]
+                        gh_calls.append(argv)
+                        if argv[1:3] == ["pr", "create"]:
+                            return subprocess.CompletedProcess(
+                                args=argv,
+                                returncode=0,
+                                stdout="https://github.com/OWNER/REPO/pull/101\n",
+                                stderr="",
+                            )
+                        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                branch = load_state(wt_root).worktree_branch
+                task_id = load_state(wt_root).task_id
+                assert branch is not None and task_id is not None
+
+                with (
+                    mock.patch("shutil.which", side_effect=_fake_which),
+                    mock.patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+
+                self.assertTrue(res.passed, res.message)
+                self.assertEqual(res.warnings, ())
+                self.assertIn("https://github.com/OWNER/REPO/pull/101", res.message)
+
+                # Verify worktree removed, branch kept on main and pushed to remote (main untouched)
+                self.assertFalse(wt_root.exists())
+                pushed_sha = _run_git(remote, "rev-parse", f"refs/heads/{branch}").strip()
+                main_remote_sha = _run_git(remote, "rev-parse", "refs/heads/main").strip()
+                self.assertNotEqual(pushed_sha, main_remote_sha)
+                commit_msg = _run_git(remote, "log", "-1", "--format=%B", f"refs/heads/{branch}")
+                expected_trailers = (
+                    f"AI-Task: {task_id}\n"
+                    "AI-Spec: docs/specs/feat.md\n"
+                    "AI-Executor: anthropic/claude-sonnet-4\n"
+                    "AI-Reviewer: openai/gpt-5\n"
+                    f"AI-Fingerprint: {fp}"
+                )
+                self.assertIn(expected_trailers, commit_msg)
+
+                # Verify .verify/** was NOT committed
+                committed_files = _run_git(
+                    remote, "ls-tree", "-r", "--name-only", f"refs/heads/{branch}"
+                ).splitlines()
+                self.assertFalse(any(p.startswith(".verify/") for p in committed_files))
+                self.assertIn("src/feat.py", committed_files)
+
+                # Verify gh pr create, comment, and merge --auto --squash calls
+                self.assertEqual(len(gh_calls), 3)
+                self.assertEqual(gh_calls[0][1:3], ["pr", "create"])
+                body_idx = gh_calls[0].index("--body") + 1
+                self.assertIn("## Verify summary", gh_calls[0][body_idx])
+                self.assertIn("## Review summary", gh_calls[0][body_idx])
+                self.assertIn("Clean.", gh_calls[0][body_idx])
+                self.assertEqual(gh_calls[1][1:4], ["pr", "comment", "https://github.com/OWNER/REPO/pull/101"])
+                self.assertEqual(
+                    gh_calls[2][1:],
+                    ["pr", "merge", "https://github.com/OWNER/REPO/pull/101", "--auto", "--squash"],
+                )
+
+                # Verify auto-state.json & session log
+                final_auto = load_auto_state(root)
+                self.assertEqual(final_auto.run_tasks_completed, 1)
+                self.assertEqual(final_auto.run_consecutive_failures, 0)
+                self.assertIsNone(final_auto.active_spec)
+                self.assertIsNone(final_auto.active_worktree)
+                rec = final_auto.tasks["docs/specs/feat.md"]
+                self.assertEqual(rec.status, "done")
+                self.assertEqual(rec.pr_url, "https://github.com/OWNER/REPO/pull/101")
+                log_events = [
+                    json.loads(line)["event"]
+                    for line in auto_log_path(root, final_auto.run_id)
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                ]
+                self.assertIn("auto_ship", log_events)
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_ship_ci_only_manual_merge_and_merge_warning_and_gh_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                _remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="manual",
+                    pr_comment=False,
+                    review_gates=["ci"],
+                    reviewers={},
+                )
+                _write_fresh_report(wt_root)
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+
+                # Missing gh -> fails cleanly with fix:, branch remains pushed
+                real_which = shutil.which
+
+                def _no_gh_which(name: str) -> str | None:
+                    if name == "gh":
+                        return None
+                    return real_which(name)
+
+                with mock.patch("shutil.which", side_effect=_no_gh_which):
+                    no_gh_res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+                self.assertFalse(no_gh_res.passed)
+                self.assertIn("gh CLI", no_gh_res.message)
+                self.assertIn("fix:", no_gh_res.message)
+                pushed_sha_before = _run_git(root, "rev-parse", branch).strip()
+
+                # Retry after gh auth login -> keeps commit SHA, succeeds without comment/merge
+                gh_calls: list[list[str]] = []
+                real_run = subprocess.run
+
+                def _gh_which(name: str) -> str | None:
+                    if name == "gh":
+                        return "/usr/bin/gh"
+                    return real_which(name)
+
+                def _fake_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        argv = [str(x) for x in cmd]
+                        gh_calls.append(argv)
+                        return subprocess.CompletedProcess(
+                            args=argv,
+                            returncode=0,
+                            stdout="https://github.com/OWNER/REPO/pull/55\n",
+                            stderr="",
+                        )
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch("shutil.which", side_effect=_gh_which),
+                    mock.patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    ok_res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+                self.assertTrue(ok_res.passed, ok_res.message)
+                self.assertEqual(len(gh_calls), 1)
+                self.assertEqual(gh_calls[0][1:3], ["pr", "create"])
+                self.assertEqual(_run_git(root, "rev-parse", branch).strip(), pushed_sha_before)
+                commit_msg = _run_git(root, "log", "-1", "--format=%B", branch)
+                self.assertIn("AI-Reviewer: ci-pending", commit_msg)
+            finally:
+                _make_writable_tree(base)
+
+        # gh pr merge failure warns with fix: while keeping PR done
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                _remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="auto",
+                    pr_comment=False,
+                    review_gates=["ci"],
+                    reviewers={},
+                )
+                _write_fresh_report(wt_root)
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _gh_which(name: str) -> str | None:
+                    return "/usr/bin/gh" if name == "gh" else real_which(name)
+
+                def _merge_fail_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        argv = [str(x) for x in cmd]
+                        if argv[1:3] == ["pr", "create"]:
+                            return subprocess.CompletedProcess(
+                                args=argv,
+                                returncode=0,
+                                stdout="https://github.com/OWNER/REPO/pull/77\n",
+                                stderr="",
+                            )
+                        return subprocess.CompletedProcess(
+                            args=argv, returncode=1, stdout="", stderr="auto-merge disabled"
+                        )
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch("shutil.which", side_effect=_gh_which),
+                    mock.patch("subprocess.run", side_effect=_merge_fail_run),
+                ):
+                    res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+                self.assertTrue(res.passed, res.message)
+                self.assertTrue(any("gh pr merge" in w and "fix:" in w for w in res.warnings))
+                self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].status, "done")
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_ship_clean_rebase_reruns_verify_and_review_and_refreshes_trailer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                fake_script = _write_fake_reviewer_script(base / "fake_reviewer.py")
+                remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="manual",
+                    pr_comment=False,
+                    review_gates=["local"],
+                    reviewers={"openai/gpt-5": [sys.executable, str(fake_script)]},
+                )
+                fp_before = _write_fresh_report(wt_root)
+                save_state(wt_root, replace(load_state(wt_root), phase="review"))
+                (wt_root / ".verify" / "REVIEW.md").write_text(
+                    f"---\nverdict: pass\nreviewer: openai/gpt-5\ndiff_sha256: {fp_before}\n---\n## Findings\nOK.\n",
+                    encoding="utf-8",
+                )
+
+                # Advance origin/main cleanly in a separate clone
+                advancer = base / "advancer"
+                _run_git(base, "clone", "--branch", "main", str(remote), str(advancer))
+                _run_git(advancer, "config", "user.name", "Other Dev")
+                _run_git(advancer, "config", "user.email", "other@example.com")
+                (advancer / "CHANGELOG.md").write_text("new main commit\n", encoding="utf-8")
+                _run_git(advancer, "add", "CHANGELOG.md")
+                _run_git(advancer, "commit", "-m", "advance main")
+                _run_git(advancer, "push", "origin", "main")
+                new_main_sha = _run_git(advancer, "rev-parse", "HEAD").strip()
+
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _gh_which(name: str) -> str | None:
+                    return "/usr/bin/gh" if name == "gh" else real_which(name)
+
+                def _fake_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        return subprocess.CompletedProcess(
+                            args=list(cmd),
+                            returncode=0,
+                            stdout="https://github.com/OWNER/REPO/pull/88\n",
+                            stderr="",
+                        )
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+
+                with (
+                    mock.patch("shutil.which", side_effect=_gh_which),
+                    mock.patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+                self.assertTrue(res.passed, res.message)
+
+                # Parent of pushed branch commit must be new_main_sha, and AI-Fingerprint refreshed
+                parent_sha = _run_git(remote, "rev-parse", f"refs/heads/{branch}^").strip()
+                self.assertEqual(parent_sha, new_main_sha)
+                commit_msg = _run_git(remote, "log", "-1", "--format=%B", f"refs/heads/{branch}")
+                self.assertIn("AI-Fingerprint:", commit_msg)
+                self.assertNotIn(f"AI-Fingerprint: {fp_before}", commit_msg)
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_ship_rebase_conflict_and_post_rebase_verify_failure_park_stuck(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="manual",
+                    pr_comment=False,
+                    issue_on_stuck=True,
+                    review_gates=["ci"],
+                    reviewers={},
+                    touch=["src/base.py", "+src/feat.py"],
+                )
+                # Modify src/base.py in worktree and also in origin/main -> guaranteed rebase conflict
+                (wt_root / "src" / "base.py").write_text("base = 999\n", encoding="utf-8")
+                _write_fresh_report(wt_root)
+
+                advancer = base / "advancer"
+                _run_git(base, "clone", "--branch", "main", str(remote), str(advancer))
+                _run_git(advancer, "config", "user.name", "Other Dev")
+                _run_git(advancer, "config", "user.email", "other@example.com")
+                (advancer / "src" / "base.py").write_text("base = 222\n", encoding="utf-8")
+                _run_git(advancer, "add", "src/base.py")
+                _run_git(advancer, "commit", "-m", "conflicting main edit")
+                _run_git(advancer, "push", "origin", "main")
+
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _gh_which(name: str) -> str | None:
+                    return "/usr/bin/gh" if name == "gh" else real_which(name)
+
+                def _fake_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        return subprocess.CompletedProcess(
+                            args=list(cmd),
+                            returncode=0,
+                            stdout="https://github.com/OWNER/REPO/issues/313\n",
+                            stderr="",
+                        )
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+
+                with (
+                    mock.patch("shutil.which", side_effect=_gh_which),
+                    mock.patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    conflict_res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+
+                self.assertFalse(conflict_res.passed)
+                self.assertIn("rebase conflict", conflict_res.message.lower())
+                self.assertIn("fix:", conflict_res.message)
+                # Worktree kept, rebase cleanly aborted, branch not pushed to origin
+                self.assertTrue(wt_root.is_dir())
+                self.assertFalse((wt_root / ".git" / "rebase-merge").exists())
+                ls_remote = _run_git(remote, "for-each-ref", f"refs/heads/{branch}")
+                self.assertEqual(ls_remote.strip(), "")
+                rec = load_auto_state(root).tasks["docs/specs/feat.md"]
+                self.assertEqual(rec.status, "stuck")
+                self.assertEqual(rec.issue_url, "https://github.com/OWNER/REPO/issues/313")
+            finally:
+                _make_writable_tree(base)
+
+        # Post-rebase verify failure parks stuck without pushing
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="manual",
+                    pr_comment=False,
+                    issue_on_stuck=False,
+                    review_gates=["ci"],
+                    reviewers={},
+                )
+                _write_fresh_report(wt_root)
+                advancer = base / "advancer"
+                _run_git(base, "clone", "--branch", "main", str(remote), str(advancer))
+                _run_git(advancer, "config", "user.name", "Other Dev")
+                _run_git(advancer, "config", "user.email", "other@example.com")
+                (advancer / "README.md").write_text("changed\n", encoding="utf-8")
+                _run_git(advancer, "add", "README.md")
+                _run_git(advancer, "commit", "-m", "advance")
+                _run_git(advancer, "push", "origin", "main")
+
+                def _pass_staged_then_fail_verify(argv: object, cwd: Path) -> tuple[int, str]:
+                    if isinstance(argv, (list, tuple)) and any(str(tok) == "pytest" for tok in argv):
+                        return _fail_verify_runner(argv, cwd)
+                    return _pass_verify_runner(argv, cwd)
+
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+                res = auto_ship(wt_root, policy, verify_runner=_pass_staged_then_fail_verify, cwd=root)
+                self.assertFalse(res.passed)
+                self.assertIn("post-rebase verification failed", res.message.lower())
+                self.assertIn("fix:", res.message)
+                self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].status, "stuck")
+                self.assertEqual(_run_git(remote, "for-each-ref", f"refs/heads/{branch}").strip(), "")
+            finally:
+                _make_writable_tree(base)
+
+
+class CheckPrePushTests(unittest.TestCase):
+    def test_check_pre_push_blocks_and_allows_expected_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _init_repo(root)
+            c1 = get_head_sha(root)
+            assert c1 is not None
+            (root / "a.txt").write_text("v2\n", encoding="utf-8")
+            _run_git(root, "add", "a.txt")
+            _run_git(root, "commit", "-m", "c2")
+            c2 = get_head_sha(root)
+            assert c2 is not None
+            # Create a non-ancestor commit on a side branch for non-fast-forward check
+            _run_git(root, "checkout", "-b", "side", c1)
+            (root / "b.txt").write_text("side\n", encoding="utf-8")
+            _run_git(root, "add", "b.txt")
+            _run_git(root, "commit", "-m", "c3")
+            c3 = get_head_sha(root)
+            assert c3 is not None
+
+            disabled_policy = _make_policy(enabled=False)
+            self.assertEqual(
+                check_pre_push(
+                    root,
+                    disabled_policy,
+                    f"refs/heads/main {c2} refs/heads/main {c1}\n",
+                ),
+                (),
+            )
+
+            policy = _make_policy(enabled=True)
+            # Unlocked -> notice only, non-blocking
+            unlocked_findings = check_pre_push(
+                root,
+                policy,
+                f"refs/heads/main {c2} refs/heads/main {c1}\n",
+                state=TaskState(unlocked=True),
+            )
+            self.assertFalse(has_blocking_findings(unlocked_findings))
+            self.assertEqual(len(unlocked_findings), 1)
+            self.assertTrue(unlocked_findings[0].notice)
+
+            blocked_cases = [
+                ("pre-push-base", f"refs/heads/main {c2} refs/heads/main {c1}\n", TaskState(auto=True)),
+                ("pre-push-tag", f"refs/tags/v1.0.0 {c2} refs/tags/v1.0.0 {ZERO_SHA}\n", TaskState()),
+                ("pre-push-delete", f"(delete) {ZERO_SHA} refs/heads/ai/t1 {c2}\n", TaskState()),
+                ("pre-push-force", f"refs/heads/ai/t1 {c3} refs/heads/ai/t1 {c2}\n", TaskState(auto=True)),
+                ("pre-push-prefix", f"refs/heads/feature/x {c2} refs/heads/feature/x {ZERO_SHA}\n", TaskState(auto=True)),
+            ]
+            for expected_rule, stdin_line, st in blocked_cases:
+                with self.subTest(expected_rule=expected_rule):
+                    findings = check_pre_push(root, policy, stdin_line, state=st)
+                    self.assertTrue(has_blocking_findings(findings))
+                    self.assertTrue(any(f.rule == expected_rule for f in findings), findings)
+                    self.assertTrue(all(f.hint for f in findings))
+
+            # Fast-forward push to ai/* allowed; feature/x allowed when state.auto=False
+            self.assertEqual(
+                check_pre_push(
+                    root,
+                    policy,
+                    f"refs/heads/ai/t1 {c2} refs/heads/ai/t1 {c1}\n",
+                    state=TaskState(auto=True),
+                ),
+                (),
+            )
+            self.assertEqual(
+                check_pre_push(
+                    root,
+                    policy,
+                    f"refs/heads/feature/x {c2} refs/heads/feature/x {ZERO_SHA}\n",
+                    state=TaskState(auto=False),
+                ),
+                (),
+            )
 
 
 if __name__ == "__main__":

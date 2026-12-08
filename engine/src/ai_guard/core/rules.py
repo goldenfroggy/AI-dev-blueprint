@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -35,6 +36,8 @@ _BYPASS_GIT_CONFIG_HOOKS_RE = re.compile(
 )
 _HOOKS_PATH_TOKEN_RE = re.compile(r"\bcore\.hooksPath\b", re.IGNORECASE)
 _READ_ONLY_CONFIG_FLAGS = frozenset({"--get", "--get-all", "--get-regexp", "-l", "--list"})
+_GIT_PUSH_RE = re.compile(rf"{_SEGMENT_SEP}{_GIT_PREFIX}\s+push\b([^;&|]*)", re.IGNORECASE)
+_PUSH_VALUE_FLAGS = frozenset({"-o", "--push-option", "--repo", "--receive-pack", "--exec"})
 
 _MUTATE_WORD_RE = re.compile(
     r"\b(chmod|attrib|icacls|IsReadOnly|Set-ItemProperty|rm|del|Remove-Item|mv|Move-Item|cp|Copy-Item|tee|Set-Content|Out-File|Add-Content)\b",
@@ -130,6 +133,114 @@ def _is_bypass_command(cmd: str) -> str | None:
                 "Modifying git core.hooksPath is forbidden; keep core.hooksPath set to "
                 "'.githooks' (run 'git config core.hooksPath .githooks' if misconfigured)."
             )
+    return None
+
+
+def _is_autonomous_push_bypass(cmd: str, *, base: str) -> str | None:
+    for match in _GIT_PUSH_RE.finditer(cmd):
+        tail = match.group(1)
+        try:
+            tokens = shlex.split(tail)
+        except ValueError:
+            tokens = tail.split()
+
+        pos_args: list[str] = []
+        has_repo_flag = False
+        after_double_dash = False
+        skip_next = False
+
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            if not after_double_dash:
+                if tok == "--":
+                    after_double_dash = True
+                    continue
+                lower = tok.lower()
+                if lower in _PUSH_VALUE_FLAGS:
+                    if lower == "--repo":
+                        has_repo_flag = True
+                    skip_next = True
+                    continue
+                if lower.startswith("--repo="):
+                    has_repo_flag = True
+                    continue
+                if (
+                    lower.startswith("--push-option=")
+                    or lower.startswith("--receive-pack=")
+                    or lower.startswith("--exec=")
+                    or (tok.startswith("-o") and len(tok) > 2)
+                ):
+                    continue
+                if (
+                    lower in ("--force", "--force-with-lease", "--force-if-includes")
+                    or lower.startswith("--force-with-lease=")
+                    or (tok.startswith("-") and not tok.startswith("--") and "f" in tok[1:])
+                ):
+                    return (
+                        "Force pushing (git push --force/-f/--force-with-lease) is forbidden in autonomous mode; "
+                        "fix: use 'ai-guard auto ship' to rebase and push cleanly, or ask a human to run 'ai-guard unlock'."
+                    )
+                if lower in ("--tags", "--follow-tags"):
+                    return (
+                        "Pushing tags is forbidden in autonomous mode; "
+                        "fix: ask a human to run 'ai-guard unlock' before pushing release tags, then run 'ai-guard lock'."
+                    )
+                if lower == "--delete" or (
+                    tok.startswith("-") and not tok.startswith("--") and "d" in tok[1:]
+                ):
+                    return (
+                        "Deleting remote refs (git push --delete/-d) is forbidden in autonomous mode; "
+                        "fix: use 'ai-guard auto ship' for branch PRs, or ask a human to run 'ai-guard unlock'."
+                    )
+                if lower == "--no-verify" or (
+                    tok.startswith("-") and not tok.startswith("--") and "n" in tok[1:]
+                ):
+                    return (
+                        "Bypassing pre-push hooks (--no-verify/-n) is forbidden in autonomous mode; "
+                        "fix: use 'ai-guard auto ship' or run 'git push' without '--no-verify'."
+                    )
+                if tok.startswith("-"):
+                    continue
+            pos_args.append(tok)
+
+        for pos in pos_args:
+            if pos.startswith("+"):
+                return (
+                    f"Force refspec push ({pos}) is forbidden in autonomous mode; "
+                    "fix: use 'ai-guard auto ship' to rebase and push without '+'."
+                )
+            if pos.startswith(":"):
+                return (
+                    f"Deleting remote ref ({pos}) is forbidden in autonomous mode; "
+                    "fix: use 'ai-guard auto ship' for branch PRs, or ask a human to run 'ai-guard unlock'."
+                )
+            if "refs/tags/" in pos:
+                return (
+                    f"Pushing tag ref ({pos}) is forbidden in autonomous mode; "
+                    "fix: ask a human to run 'ai-guard unlock' before pushing release tags, then run 'ai-guard lock'."
+                )
+
+        if has_repo_flag:
+            refspecs = pos_args
+        elif len(pos_args) == 1 and (
+            ":" in pos_args[0] or pos_args[0].startswith("refs/") or pos_args[0] == base
+        ):
+            refspecs = pos_args
+        else:
+            refspecs = pos_args[1:]
+
+        for refspec in refspecs:
+            cleaned = refspec.lstrip("+")
+            dst = cleaned.split(":", 1)[1] if ":" in cleaned else cleaned
+            if dst == base or dst == f"refs/heads/{base}":
+                return (
+                    f"Direct push to protected base branch {base!r} is forbidden in autonomous mode; "
+                    "fix: use 'ai-guard auto ship' to push an autonomous branch and open a PR, "
+                    "or ask a human to run 'ai-guard unlock'."
+                )
+
     return None
 
 
@@ -281,6 +392,11 @@ def evaluate_pre_shell(
     bypass_reason = _is_bypass_command(cmd)
     if bypass_reason is not None:
         return Decision("deny", bypass_reason)
+
+    if policy.autonomy.enabled:
+        push_bypass = _is_autonomous_push_bypass(cmd, base=policy.autonomy.base)
+        if push_bypass is not None:
+            return Decision("deny", push_bypass)
 
     if _has_mutating_token(cmd):
         from ai_guard.core.guardrails import get_protected_patterns

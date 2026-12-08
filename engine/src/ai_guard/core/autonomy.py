@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
+from ai_guard import __version__
 from ai_guard.adapters import enabled_owned_paths
 from ai_guard.core.backlog import (
     BacklogError,
@@ -24,21 +25,35 @@ from ai_guard.core.frontmatter import FrontmatterError, dump_frontmatter, parse_
 from ai_guard.core.gitutil import (
     GitError,
     add_worktree,
+    commit_staged,
     delete_branch,
+    fetch_remote_branch,
     get_head_sha,
     get_main_repo_root,
+    is_ancestor,
     is_linked_worktree,
     list_dirty_paths_vs_head,
+    push_branch,
+    rebase_onto,
     remove_worktree,
+    resolve_ref,
+    run_git,
+    stage_all_excluding_verify,
 )
 from ai_guard.core.globs import normalize_path
-from ai_guard.core.guardrails import get_protected_patterns
+from ai_guard.core.guardrails import (
+    format_findings,
+    get_protected_patterns,
+    has_blocking_findings,
+)
 from ai_guard.core.lock import lock_repo, unlock_repo
 from ai_guard.core.policy import Policy, ReviewerCommandConfig
 from ai_guard.core.review import (
     ReviewError,
     ReviewVerdict,
+    check_review_gate,
     extract_vendor,
+    read_review_verdict,
     review_bundle_path,
     review_path,
 )
@@ -62,8 +77,18 @@ from ai_guard.core.task import (
     generate_task_id,
     resolve_spec_rel_path,
     resolve_worktree_allocation,
+    task_done,
     task_resume,
     task_review,
+)
+from ai_guard.core.verify import (
+    CommandRunner,
+    format_staged_result,
+    format_verify_result,
+    read_report,
+    report_path,
+    run_staged_pipeline,
+    run_verify,
 )
 
 AUTONOMY_DISABLED_MESSAGE = (
@@ -1692,5 +1717,642 @@ def auto_review(
             "next: run 'ai-guard auto ship'."
         ),
         warnings=review_res.warnings,
+        auto_state=updated,
+    )
+
+
+def _extract_spec_title(repo_root: Path, spec_rel: str) -> str:
+    fallback = Path(spec_rel).stem
+    spec_file = repo_root / normalize_path(spec_rel)
+    if not spec_file.is_file():
+        return fallback
+    try:
+        raw = spec_file.read_text(encoding="utf-8")
+        _data, body = parse_frontmatter(raw)
+    except (OSError, FrontmatterError):
+        body = raw if "raw" in locals() else ""
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            heading = stripped[2:].strip()
+            if heading.lower().startswith("spec:"):
+                heading = heading[5:].strip()
+            cleaned = " ".join(heading.split())
+            return cleaned or fallback
+    return fallback
+
+
+def _build_ship_commit_message(
+    *,
+    task_id: str,
+    spec_key: str,
+    title: str,
+    executor: str,
+    reviewer: str,
+    fingerprint: str,
+) -> str:
+    clean_title = " ".join(title.split()) or Path(spec_key).stem
+    subject = f"auto({task_id}): {clean_title}"
+    trailers = (
+        f"AI-Task: {task_id}",
+        f"AI-Spec: {spec_key}",
+        f"AI-Executor: {executor}",
+        f"AI-Reviewer: {reviewer}",
+        f"AI-Fingerprint: {fingerprint}",
+    )
+    return subject + "\n\n" + "\n".join(trailers)
+
+
+def _build_pr_body(
+    repo_root: Path,
+    *,
+    task_id: str,
+    spec_key: str,
+    executor: str,
+    reviewer: str,
+    fingerprint: str,
+    review_verdict: ReviewVerdict | None,
+) -> str:
+    lines = [
+        f"Autonomous PR for `{spec_key}` (`{task_id}`).",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| `AI-Task` | `{task_id}` |",
+        f"| `AI-Spec` | `{spec_key}` |",
+        f"| `AI-Executor` | `{executor}` |",
+        f"| `AI-Reviewer` | `{reviewer}` |",
+        f"| `AI-Fingerprint` | `{fingerprint}` |",
+        "",
+        "## Verify summary",
+    ]
+    rep_file = report_path(repo_root)
+    if rep_file.is_file():
+        try:
+            rep = read_report(repo_root)
+            checks = ", ".join(rep.checks) if rep.checks else "none"
+            gates = ", ".join(rep.gates) if rep.gates else "none"
+            lines.append(f"- **Engine:** `{rep.engine}`")
+            lines.append(f"- **Gates:** {gates}")
+            lines.append(f"- **Checks:** {checks}")
+            lines.append(f"- **Head:** `{rep.head}`")
+            lines.append(f"- **Fingerprint:** `{rep.fingerprint}`")
+        except FrontmatterError:
+            lines.append(rep_file.read_text(encoding="utf-8").strip())
+    else:
+        lines.append("_`.verify/REPORT.md` not available._")
+
+    lines.extend(["", "## Review summary"])
+    if review_verdict is not None:
+        lines.append(f"- **Verdict:** `{review_verdict.verdict}`")
+        lines.append(f"- **Reviewer:** `{review_verdict.reviewer or 'unknown'}`")
+        lines.append(f"- **Diff SHA-256:** `{review_verdict.diff_sha256}`")
+        body = review_verdict.body.strip()
+        if body:
+            lines.extend(["", body])
+    else:
+        lines.append("Local review gate skipped; CI gate `ai-guard/review` required.")
+
+    return "\n".join(lines) + "\n"
+
+
+def _run_gh(
+    cwd: Path,
+    args: Sequence[str],
+    *,
+    timeout: int = 30,
+) -> tuple[bool, str, str]:
+    gh_bin = shutil.which("gh")
+    if gh_bin is None:
+        return False, "", "gh CLI not found on PATH"
+    try:
+        proc = subprocess.run(
+            [gh_bin, *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "", str(exc)
+    detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+    return proc.returncode == 0, proc.stdout, detail
+
+
+def auto_ship(
+    repo_root: Path,
+    policy: Policy,
+    *,
+    now: datetime | None = None,
+    verify_runner: CommandRunner | None = None,
+    cwd: Path | None = None,
+) -> AutoCommandResult:
+    """Verify, commit with trailers, rebase onto base, push branch, open PR, and clean worktree."""
+    if not policy.autonomy.enabled:
+        return AutoCommandResult(passed=False, message=AUTONOMY_DISABLED_MESSAGE)
+
+    auto_state = load_auto_state(repo_root)
+    stopped, stop_reason = is_session_stopped(repo_root, auto_state)
+    if stopped:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous session is stopped ({stop_reason}); "
+                "fix: ask a human to run 'ai-guard auto resume' or 'ai-guard auto start'"
+            ),
+        )
+    if not auto_state.active:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                "no active autonomous session; "
+                "fix: ask a human to run 'ai-guard auto start'"
+            ),
+        )
+
+    state = load_state(repo_root)
+    if (
+        not state.auto
+        or state.phase not in ("execute", "review")
+        or state.tier != 2
+        or not state.spec
+        or not state.task_id
+        or not state.worktree_branch
+    ):
+        hint = (
+            f'cd "{auto_state.active_worktree}" and run \'ai-guard auto ship\''
+            if auto_state.active_worktree
+            else "run 'ai-guard auto next' to start an autonomous task"
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=f"'ai-guard auto ship' must run inside an active autonomous worktree; fix: {hint}",
+        )
+
+    spec_key = normalize_path(state.spec)
+    existing_rec = auto_state.tasks.get(spec_key)
+    if (
+        (auto_state.active_spec is not None and auto_state.active_spec != spec_key)
+        or (
+            auto_state.active_spec is None
+            and existing_rec is not None
+            and existing_rec.status != "in_progress"
+        )
+    ):
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"worktree spec {spec_key} is not the active autonomous task "
+                f"({auto_state.active_spec or 'none'}); "
+                "fix: run 'ai-guard auto status' to inspect active worktrees"
+            ),
+        )
+
+    branch = state.worktree_branch
+    if not branch.startswith(policy.autonomy.branch_prefix) or branch == policy.autonomy.base:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"unsafe autonomous branch {branch!r} (expected prefix {policy.autonomy.branch_prefix!r}); "
+                "fix: run 'ai-guard auto next' to create a valid autonomous branch"
+            ),
+        )
+
+    dt = _utc_now(now)
+    ts = _utc_now_iso(dt)
+    run_breach = check_run_budget(auto_state, policy, now=dt)
+    if run_breach is not None:
+        parked_state, park_warnings = park_task_stuck(
+            repo_root,
+            policy,
+            spec=spec_key,
+            reason=run_breach,
+            now=dt,
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous run budget reached ({run_breach}); task {spec_key} parked as stuck; "
+                "fix: review progress and ask a human to run 'ai-guard auto start' or 'ai-guard auto resume'"
+            ),
+            warnings=park_warnings,
+            auto_state=parked_state,
+        )
+
+    task_rec = existing_rec or AutoTaskRecord(
+        status="in_progress",
+        task_id=state.task_id,
+        branch=branch,
+        worktree=str(repo_root.resolve()),
+        started=state.started,
+    )
+    task_breach = check_task_budget(task_rec, policy, now=dt)
+    if task_breach is not None:
+        parked_state, park_warnings = park_task_stuck(
+            repo_root,
+            policy,
+            spec=spec_key,
+            reason=task_breach,
+            now=dt,
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous task budget reached ({task_breach}); task {spec_key} parked as stuck; "
+                f"fix: inspect worktree and run 'ai-guard auto resume --spec {spec_key}'"
+            ),
+            warnings=park_warnings,
+            auto_state=parked_state,
+        )
+
+    fp = compute_tree_fingerprint(repo_root)
+    if not report_path(repo_root).is_file():
+        return AutoCommandResult(
+            passed=False,
+            message=".verify/REPORT.md missing; fix: run 'ai-guard verify' before 'ai-guard auto ship'",
+        )
+    try:
+        report = read_report(repo_root)
+    except FrontmatterError as exc:
+        return AutoCommandResult(
+            passed=False,
+            message=f"invalid .verify/REPORT.md ({exc}); fix: run 'ai-guard verify' before 'ai-guard auto ship'",
+        )
+
+    dirty = list_dirty_paths_vs_head(repo_root, ignore_verify=True)
+    head_sha = get_head_sha(repo_root)
+    has_existing_commit = bool(head_sha and state.base and head_sha != state.base)
+
+    report_fresh = report.head == fp.head and report.fingerprint == fp.fingerprint
+    retry_committed = False
+    if report_fresh:
+        attested_fp = fp.fingerprint
+    else:
+        head_msg = (
+            run_git(["log", "-1", "--format=%B", "HEAD"], cwd=repo_root).stdout.strip()
+            if (not dirty and has_existing_commit)
+            else ""
+        )
+        if (
+            not dirty
+            and has_existing_commit
+            and f"AI-Task: {state.task_id}" in head_msg
+            and f"AI-Fingerprint: {report.fingerprint}" in head_msg
+        ):
+            retry_committed = True
+            attested_fp = report.fingerprint
+        else:
+            return AutoCommandResult(
+                passed=False,
+                message="stale .verify/REPORT.md (fingerprint mismatch); fix: run 'ai-guard verify' before 'ai-guard auto ship'",
+            )
+
+    effective_executor = state.executor or auto_state.executor or policy.autonomy.executor
+    if not _is_valid_vendor_model(effective_executor):
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                "valid '<vendor>/<model>' executor is required for commit trailers; "
+                "fix: pass '--executor <vendor>/<model>' to 'ai-guard auto start' or set 'autonomy.executor' in .blueprint.json"
+            ),
+        )
+    assert effective_executor is not None
+
+    local_review = "local" in policy.autonomy.review_gates
+    review_verdict: ReviewVerdict | None = None
+    if local_review:
+        review_findings = check_review_gate(repo_root, state, attested_fp)
+        if has_blocking_findings(review_findings):
+            return AutoCommandResult(
+                passed=False,
+                message=format_findings(review_findings),
+                auto_state=auto_state,
+            )
+        review_verdict = read_review_verdict(repo_root)
+        exec_vendor = extract_vendor(effective_executor)
+        rev_vendor = extract_vendor(review_verdict.reviewer)
+        if exec_vendor is not None and rev_vendor is not None and exec_vendor == rev_vendor:
+            return AutoCommandResult(
+                passed=False,
+                message=(
+                    f"review-vendor conflict: reviewer {review_verdict.reviewer} shares vendor {exec_vendor!r} "
+                    f"with executor {effective_executor}; "
+                    "fix: run 'ai-guard auto review' with a cross-vendor reviewer"
+                ),
+            )
+        reviewer_trailer = review_verdict.reviewer or "unknown"
+    else:
+        reviewer_trailer = "ci-pending"
+
+    if not dirty and not has_existing_commit:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                "no changes or commits since task start; "
+                "fix: implement spec changes, run 'ai-guard verify', then 'ai-guard auto ship'"
+            ),
+        )
+
+    if not retry_committed:
+        if dirty:
+            stage_all_excluding_verify(repo_root)
+
+        staged_res = run_staged_pipeline(repo_root, policy, runner=verify_runner)
+        if not staged_res.passed:
+            msg = format_staged_result(staged_res)
+            if "fix:" not in msg.lower():
+                msg = f"{msg}\nfix: resolve staged checks above and re-run 'ai-guard verify' then 'ai-guard auto ship'"
+            return AutoCommandResult(
+                passed=False,
+                message=msg,
+                auto_state=auto_state,
+            )
+
+    try:
+        upstream_ref = fetch_remote_branch(repo_root, "origin", policy.autonomy.base)
+    except GitError as exc:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"failed to fetch origin/{policy.autonomy.base} ({exc}); "
+                f"fix: check remote 'origin' and network connectivity, then re-run 'ai-guard auto ship'"
+            ),
+        )
+
+    spec_title = _extract_spec_title(repo_root, spec_key)
+    if not retry_committed:
+        commit_msg = _build_ship_commit_message(
+            task_id=state.task_id,
+            spec_key=spec_key,
+            title=spec_title,
+            executor=effective_executor,
+            reviewer=reviewer_trailer,
+            fingerprint=attested_fp,
+        )
+        if dirty:
+            try:
+                commit_staged(repo_root, commit_msg, amend=False)
+            except GitError as exc:
+                return AutoCommandResult(
+                    passed=False,
+                    message=(
+                        f"failed to create commit ({exc}); "
+                        "fix: resolve the error above, re-run 'ai-guard verify', then 'ai-guard auto ship'"
+                    ),
+                )
+        else:
+            existing_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=repo_root).stdout.strip()
+            if existing_msg != commit_msg.strip():
+                try:
+                    commit_staged(repo_root, commit_msg, amend=True)
+                except GitError as exc:
+                    return AutoCommandResult(
+                        passed=False,
+                        message=(
+                            f"failed to amend commit with trailers ({exc}); "
+                            "fix: resolve the error above, re-run 'ai-guard verify', then 'ai-guard auto ship'"
+                        ),
+                    )
+
+    if not is_ancestor(repo_root, upstream_ref, "HEAD"):
+        rebased, rebase_err = rebase_onto(repo_root, upstream_ref)
+        if not rebased:
+            park_reason = f"rebase conflict onto {upstream_ref}: {rebase_err}"
+            parked_state, park_warnings = park_task_stuck(
+                repo_root,
+                policy,
+                spec=spec_key,
+                reason=park_reason,
+                now=dt,
+            )
+            return AutoCommandResult(
+                passed=False,
+                message=(
+                    f"Rebase conflict onto {upstream_ref} ({rebase_err}); aborted rebase and parked {spec_key} as stuck; "
+                    f'fix: inspect and rebase "{repo_root}" manually, then run \'ai-guard auto resume --spec {spec_key}\'.'
+                ),
+                warnings=park_warnings,
+                auto_state=parked_state,
+            )
+
+        new_base_sha = resolve_ref(repo_root, upstream_ref) or state.base
+        state = replace(state, base=new_base_sha, phase="execute")
+        save_state(repo_root, state)
+
+        verify_res = run_verify(
+            repo_root,
+            policy,
+            engine_version=__version__,
+            runner=verify_runner,
+        )
+        if not verify_res.passed:
+            parked_state, park_warnings = park_task_stuck(
+                repo_root,
+                policy,
+                spec=spec_key,
+                reason=f"post-rebase verify failed after rebasing onto {upstream_ref}",
+                now=dt,
+            )
+            return AutoCommandResult(
+                passed=False,
+                message=(
+                    f"Post-rebase verification failed after rebasing onto {upstream_ref}:\n"
+                    f"{format_verify_result(verify_res)}\n"
+                    f"Task {spec_key} parked as stuck without pushing; "
+                    f'fix: resolve errors in "{repo_root}" and run \'ai-guard auto resume --spec {spec_key}\'.'
+                ),
+                warnings=park_warnings,
+                auto_state=parked_state,
+            )
+
+        fp = compute_tree_fingerprint(repo_root)
+        attested_fp = fp.fingerprint
+        if local_review:
+            rev_res = auto_review(repo_root, policy, now=dt)
+            if not rev_res.passed:
+                latest_auto = load_auto_state(repo_root)
+                latest_rec = latest_auto.tasks.get(spec_key)
+                if latest_rec is not None and latest_rec.status == "stuck":
+                    parked_state = latest_auto
+                    park_warnings = rev_res.warnings
+                else:
+                    parked_state, more_warnings = park_task_stuck(
+                        repo_root,
+                        policy,
+                        spec=spec_key,
+                        reason=f"post-rebase review failed: {rev_res.message}",
+                        now=dt,
+                    )
+                    park_warnings = (*rev_res.warnings, *more_warnings)
+                return AutoCommandResult(
+                    passed=False,
+                    message=(
+                        f"Post-rebase review failed after rebasing onto {upstream_ref}: {rev_res.message}\n"
+                        f"Task {spec_key} parked as stuck without pushing; "
+                        f"fix: inspect findings and run 'ai-guard auto resume --spec {spec_key}'."
+                    ),
+                    warnings=park_warnings,
+                    auto_state=parked_state,
+                )
+            review_verdict = read_review_verdict(repo_root)
+            reviewer_trailer = review_verdict.reviewer or reviewer_trailer
+            state = load_state(repo_root)
+
+        refreshed_msg = _build_ship_commit_message(
+            task_id=state.task_id or task_rec.task_id or branch,
+            spec_key=spec_key,
+            title=spec_title,
+            executor=effective_executor,
+            reviewer=reviewer_trailer,
+            fingerprint=attested_fp,
+        )
+        try:
+            commit_staged(repo_root, refreshed_msg, amend=True)
+        except GitError as exc:
+            return AutoCommandResult(
+                passed=False,
+                message=(
+                    f"failed to update commit trailers after rebase ({exc}); "
+                    "fix: resolve git error and re-run 'ai-guard auto ship'"
+                ),
+            )
+
+    try:
+        push_branch(repo_root, "origin", branch)
+    except GitError as exc:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"failed to push branch {branch} to origin ({exc}); "
+                f"fix: verify remote permissions and push protections, then re-run 'ai-guard auto ship'"
+            ),
+        )
+
+    if shutil.which("gh") is None:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"pushed {branch}, but gh CLI was not found on PATH; "
+                f"fix: install GitHub CLI 'gh' and run 'gh auth login', then open a PR for '{branch}' or re-run 'ai-guard auto ship'"
+            ),
+        )
+
+    pr_title = f"auto({state.task_id}): {spec_title}"
+    pr_body = _build_pr_body(
+        repo_root,
+        task_id=state.task_id,
+        spec_key=spec_key,
+        executor=effective_executor,
+        reviewer=reviewer_trailer,
+        fingerprint=attested_fp,
+        review_verdict=review_verdict,
+    )
+    pr_ok, pr_stdout, pr_detail = _run_gh(
+        repo_root,
+        [
+            "pr",
+            "create",
+            "--base",
+            policy.autonomy.base,
+            "--head",
+            branch,
+            "--title",
+            pr_title,
+            "--body",
+            pr_body,
+        ],
+    )
+    if not pr_ok:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"pushed {branch}, but 'gh pr create' failed ({pr_detail}); "
+                f"fix: run 'gh auth login' and open PR for '{branch}' onto '{policy.autonomy.base}' (or re-run 'ai-guard auto ship')"
+            ),
+        )
+    pr_lines = [line.strip() for line in pr_stdout.splitlines() if line.strip()]
+    pr_url = pr_lines[-1] if pr_lines else branch
+
+    warnings: list[str] = []
+    if policy.autonomy.notifications.pr_comment and pr_url:
+        comment_body = (
+            f"Automated ship summary for `{spec_key}` (`{state.task_id}`):\n"
+            f"- Executor: `{effective_executor}`\n"
+            f"- Reviewer: `{reviewer_trailer}`\n"
+            f"- Fingerprint: `{attested_fp}`"
+        )
+        c_ok, _c_out, c_detail = _run_gh(
+            repo_root,
+            ["pr", "comment", pr_url, "--body", comment_body],
+        )
+        if not c_ok:
+            warnings.append(
+                f"warning: PR created ({pr_url}), but 'gh pr comment' failed ({c_detail}); "
+                "fix: post a summary comment manually if needed"
+            )
+
+    if policy.autonomy.merge == "auto" and pr_url:
+        m_ok, _m_out, m_detail = _run_gh(
+            repo_root,
+            ["pr", "merge", pr_url, "--auto", "--squash"],
+        )
+        if not m_ok:
+            warnings.append(
+                f"warning: PR created ({pr_url}), but 'gh pr merge --auto --squash' failed ({m_detail}); "
+                f"fix: enable auto-merge in repository settings or run 'gh pr merge {pr_url} --auto --squash'"
+            )
+
+    main_root = get_main_repo_root(repo_root)
+    latest_auto = load_auto_state(main_root)
+    tasks = dict(latest_auto.tasks)
+    cur_rec = tasks.get(spec_key) or task_rec
+    tasks[spec_key] = replace(
+        cur_rec,
+        status="done",
+        updated=ts,
+        consecutive_failures=0,
+        pr_url=pr_url,
+        reason=None,
+    )
+    updated = replace(
+        latest_auto,
+        run_tasks_completed=latest_auto.run_tasks_completed + 1,
+        run_consecutive_failures=0,
+        active_task_id=None,
+        active_spec=None,
+        active_worktree=None,
+        active_branch=None,
+        tasks=tasks,
+    )
+    save_auto_state(main_root, updated)
+    append_auto_log(
+        main_root,
+        run_id=updated.run_id,
+        event="auto_ship",
+        spec=spec_key,
+        task_id=state.task_id,
+        detail=f"branch={branch} pr={pr_url}",
+        now=dt,
+    )
+
+    done_res = task_done(repo_root, policy=policy, cwd=cwd)
+    warnings.extend(done_res.warnings)
+    if not done_res.passed:
+        warnings.append(
+            f"warning: task cleanup incomplete ({done_res.message}); "
+            f'fix: run \'ai-guard task done --worktree {state.task_id}\' from "{main_root}"'
+        )
+
+    return AutoCommandResult(
+        passed=True,
+        message=(
+            f"Shipped autonomous task {state.task_id} ({branch} -> {pr_url}); "
+            "next: run 'ai-guard auto next'."
+        ),
+        warnings=tuple(warnings),
         auto_state=updated,
     )

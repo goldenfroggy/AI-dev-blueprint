@@ -111,6 +111,8 @@ def build_parser() -> argparse.ArgumentParser:
     check_mode.add_argument("--working", action="store_true")
     check_mode.add_argument("--staged", action="store_true")
     check_mode.add_argument("--range", dest="diff_range", metavar="A...B")
+    check_mode.add_argument("--pre-push", action="store_true")
+    check.add_argument("pre_push_args", nargs="*", metavar="REMOTE_ARGS")
 
     subparsers.add_parser("lock")
     subparsers.add_parser("unlock")
@@ -153,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto_start_parser.add_argument("--executor", metavar="VENDOR/MODEL")
     auto_sub.add_parser("next")
     auto_sub.add_parser("review")
+    auto_sub.add_parser("ship")
     auto_sub.add_parser("status")
     auto_stop_parser = auto_sub.add_parser("stop")
     auto_stop_parser.add_argument("--reason", metavar="TEXT")
@@ -465,6 +468,7 @@ def _dispatch(
         if args.command == "check":
             from ai_guard.core.guardrails import (
                 DiffMode,
+                check_pre_push,
                 check_repo,
                 format_findings,
                 has_blocking_findings,
@@ -472,6 +476,24 @@ def _dispatch(
             from ai_guard.core.verify import format_staged_result, run_staged_pipeline
 
             assert repo_root is not None and policy is not None
+            if args.pre_push:
+                stdin_text = sys.stdin.read()
+                remote_name = (
+                    args.pre_push_args[0] if len(args.pre_push_args) >= 1 else None
+                )
+                remote_url = (
+                    args.pre_push_args[1] if len(args.pre_push_args) >= 2 else None
+                )
+                findings = check_pre_push(
+                    repo_root,
+                    policy,
+                    stdin_text,
+                    remote_name=remote_name,
+                    remote_url=remote_url,
+                )
+                if findings:
+                    print(format_findings(findings))
+                return EXIT_FAIL if has_blocking_findings(findings) else EXIT_OK
             if args.staged:
                 staged_res = run_staged_pipeline(repo_root, policy)
                 print(format_staged_result(staged_res))
@@ -614,6 +636,7 @@ def _dispatch(
                 auto_next,
                 auto_resume,
                 auto_review,
+                auto_ship,
                 auto_start,
                 auto_status,
                 auto_stop,
@@ -626,6 +649,8 @@ def _dispatch(
                 auto_res = auto_next(repo_root, policy)
             elif args.auto_command == "review":
                 auto_res = auto_review(repo_root, policy)
+            elif args.auto_command == "ship":
+                auto_res = auto_ship(repo_root, policy, cwd=Path.cwd())
             elif args.auto_command == "status":
                 auto_res = auto_status(repo_root, policy)
             elif args.auto_command == "stop":
@@ -694,6 +719,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if bool(args.spec) == bool(args.micro):
             print(
                 "ai-guard task start: specify exactly one of SPEC or --micro",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+
+    if args.command == "check":
+        if not args.pre_push and args.pre_push_args:
+            print(
+                "ai-guard check: positional remote args are only valid with --pre-push",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if args.pre_push and len(args.pre_push_args) > 2:
+            print(
+                "ai-guard check --pre-push: accepts at most 2 positional args (REMOTE_NAME REMOTE_URL)",
                 file=sys.stderr,
             )
             return EXIT_USAGE
