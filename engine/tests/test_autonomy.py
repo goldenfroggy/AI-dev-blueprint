@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -18,6 +20,7 @@ from ai_guard.core.autonomy import (
     auto_log_path,
     auto_next,
     auto_resume,
+    auto_review,
     auto_start,
     auto_status,
     auto_stop,
@@ -27,15 +30,27 @@ from ai_guard.core.autonomy import (
     find_protected_touch_overlaps,
     globs_overlap,
     park_task_stuck,
+    parse_reviewer_stdout,
 )
 from ai_guard.core.backlog import BacklogError
+from ai_guard.core.events import Event
+from ai_guard.core.fingerprint import compute_tree_fingerprint
 from ai_guard.core.gitutil import add_worktree, get_head_sha
 from ai_guard.core.policy import Policy, parse_policy
+from ai_guard.core.review import (
+    ReviewError,
+    check_review_gate,
+    read_review_verdict,
+    review_bundle_path,
+    review_path,
+)
+from ai_guard.core.rules import evaluate_pre_edit
 from ai_guard.core.spec_gate import TouchRule
 from ai_guard.core.state import (
     AutoState,
     AutoTaskRecord,
     StateError,
+    TaskState,
     auto_state_path,
     auto_stop_path,
     clear_auto_stop,
@@ -44,8 +59,10 @@ from ai_guard.core.state import (
     load_state,
     read_auto_stop_reason,
     save_auto_state,
+    save_state,
     write_auto_stop,
 )
+from ai_guard.core.verify import CheckRunResult, write_report
 
 
 def _run_git(root: Path, *args: str) -> str:
@@ -915,6 +932,437 @@ class BudgetsAndStuckParkingTests(unittest.TestCase):
             self.assertFalse(state2.active)
             self.assertTrue(state2.stopped)
             self.assertTrue(is_auto_stop_set(root))
+
+
+def _write_fake_reviewer_script(path: Path) -> Path:
+    path.write_text(
+        "import os, re, sys\n"
+        "from pathlib import Path\n"
+        "bundle_arg = sys.argv[1] if len(sys.argv) > 1 else None\n"
+        "bundle = Path(bundle_arg).read_text(encoding='utf-8') if bundle_arg else sys.stdin.read()\n"
+        "mode = os.environ.get('FAKE_REVIEW_MODE', 'pass')\n"
+        "if mode == 'nonzero':\n"
+        "    sys.stderr.write('simulated reviewer failure\\n')\n"
+        "    sys.exit(2)\n"
+        "if mode == 'bad_fm':\n"
+        "    sys.stdout.write('not valid frontmatter\\n')\n"
+        "    sys.exit(0)\n"
+        "if mode == 'bad_verdict':\n"
+        "    m = re.search(r'^fingerprint:\\s*(\\S+)', bundle, re.M)\n"
+        "    fp = m.group(1) if m else 'missing'\n"
+        "    sys.stdout.write(f'---\\nverdict: maybe\\nreviewer: openai/gpt-5\\ndiff_sha256: {fp}\\n---\\n## Findings\\n')\n"
+        "    sys.exit(0)\n"
+        "if mode == 'wrong_fp':\n"
+        "    sys.stdout.write('---\\nverdict: pass\\nreviewer: openai/gpt-5\\ndiff_sha256: deadbeef\\n---\\n## Findings\\nNone.\\n')\n"
+        "    sys.exit(0)\n"
+        "if mode == 'same_vendor':\n"
+        "    m = re.search(r'^fingerprint:\\s*(\\S+)', bundle, re.M)\n"
+        "    fp = m.group(1) if m else 'missing'\n"
+        "    sys.stdout.write(f'---\\nverdict: pass\\nreviewer: anthropic/claude-opus-4\\ndiff_sha256: {fp}\\n---\\n## Findings\\nNone.\\n')\n"
+        "    sys.exit(0)\n"
+        "m = re.search(r'^fingerprint:\\s*(\\S+)', bundle, re.M)\n"
+        "fp = m.group(1) if m else 'missing'\n"
+        "if mode == 'fail':\n"
+        "    sys.stdout.write(f'---\\nverdict: fail\\nreviewer: openai/gpt-5\\ndiff_sha256: {fp}\\n---\\n## Findings\\n- Missing edge case test\\n')\n"
+        "    sys.exit(0)\n"
+        "out = f'---\\nverdict: pass\\nreviewer: openai/gpt-5\\ndiff_sha256: {fp}\\n---\\n## Findings\\nNo blocking issues.\\n'\n"
+        "if mode == 'fenced':\n"
+        "    out = f'```markdown\\n{out}```\\n'\n"
+        "sys.stdout.write(out)\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _setup_auto_review_worktree(
+    base: Path,
+    *,
+    reviewers: dict[str, list[str]] | None = None,
+    review_gates: list[str] | None = None,
+    budgets: dict[str, int] | None = None,
+    issue_on_stuck: bool = False,
+) -> tuple[Path, Path, Policy]:
+    root = base / "repo"
+    root.mkdir()
+    _init_repo(root)
+    _write_spec(root, "docs/specs/feat.md", status="APPROVED", touch=["+src/feat.py"])
+    (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    (root / ".blueprint.json").write_text("{}\n", encoding="utf-8")
+    (root / "docs" / "BACKLOG.md").write_text("- [ ] docs/specs/feat.md\n", encoding="utf-8")
+    _run_git(root, "add", "-A")
+    _run_git(root, "commit", "-m", "init backlog and spec")
+
+    policy = _make_policy(
+        enabled=True,
+        executor="anthropic/claude-sonnet-4",
+        reviewers=reviewers,
+        review_gates=review_gates,
+        budgets=budgets,
+        issue_on_stuck=issue_on_stuck,
+    )
+    t0 = datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc)
+    start_res = auto_start(root, policy, now=t0)
+    assert start_res.passed, start_res.message
+    next_res = auto_next(root, policy, now=t0)
+    assert next_res.passed, next_res.message
+    wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
+    (wt_root / "src").mkdir(exist_ok=True)
+    (wt_root / "src" / "feat.py").write_text("def feat() -> int:\n    return 1\n", encoding="utf-8")
+    return root, wt_root, policy
+
+
+def _write_fresh_report(wt_root: Path) -> str:
+    fp = compute_tree_fingerprint(wt_root)
+    write_report(
+        wt_root,
+        engine_version="0.1.6.dev0",
+        head=fp.head,
+        fingerprint=fp.fingerprint,
+        task=load_state(wt_root).task_id or "t1",
+        tier="2",
+        results=[
+            CheckRunResult(
+                name="pytest",
+                argv=("pytest",),
+                returncode=0,
+                seconds=0.1,
+                output_tail=(),
+            )
+        ],
+    )
+    return fp.fingerprint
+
+
+class AutoReviewTests(unittest.TestCase):
+    def test_parse_reviewer_stdout_validation_and_fences(self) -> None:
+        raw = "---\nverdict: pass\nreviewer: openai/gpt-5\ndiff_sha256: abc123\n---\n## Findings\nOK.\n"
+        parsed = parse_reviewer_stdout(
+            f"```markdown\n{raw}```\n",
+            expected_fingerprint="abc123",
+            configured_reviewer="openai/gpt-5",
+            executor="anthropic/claude-sonnet-4",
+        )
+        self.assertEqual(parsed.verdict, "pass")
+        self.assertEqual(parsed.reviewer, "openai/gpt-5")
+        self.assertEqual(parsed.diff_sha256, "abc123")
+
+        # Missing reviewer in stdout defaults to configured cross-vendor reviewer
+        no_rev = parse_reviewer_stdout(
+            "---\nverdict: pass\ndiff_sha256: abc123\n---\n## Findings\nOK.\n",
+            expected_fingerprint="abc123",
+            configured_reviewer="openai/gpt-5",
+            executor="anthropic/claude-sonnet-4",
+        )
+        self.assertEqual(no_rev.reviewer, "openai/gpt-5")
+
+        for bad in (
+            "",
+            "plain text without frontmatter",
+            "---\nverdict: unknown\ndiff_sha256: abc123\n---\n",
+            "---\nverdict: pass\ndiff_sha256: wrong\n---\n",
+            "---\nverdict: pass\nreviewer: anthropic/claude-opus-4\ndiff_sha256: abc123\n---\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ReviewError):
+                parse_reviewer_stdout(
+                    bad,
+                    expected_fingerprint="abc123",
+                    configured_reviewer="openai/gpt-5",
+                    executor="anthropic/claude-sonnet-4",
+                )
+
+    def test_auto_review_preconditions_ci_only_and_vendor_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "disabled_repo"
+            root.mkdir()
+            _init_repo(root)
+
+            disabled = auto_review(root, _make_policy(enabled=False))
+            self.assertFalse(disabled.passed)
+            self.assertEqual(disabled.message, AUTONOMY_DISABLED_MESSAGE)
+
+            enabled_policy = _make_policy(enabled=True)
+            inactive = auto_review(root, enabled_policy)
+            self.assertFalse(inactive.passed)
+            self.assertIn("ai-guard auto start", inactive.message)
+
+            # Active session in main checkout (not auto worktree) fails closed
+            (root / "docs").mkdir(exist_ok=True)
+            (root / "docs" / "BACKLOG.md").write_text("- [ ] docs/specs/feat.md\n", encoding="utf-8")
+            _write_spec(root, "docs/specs/feat.md", status="APPROVED", touch=["+src/feat.py"])
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "add spec")
+            self.assertTrue(auto_start(root, enabled_policy).passed)
+            not_wt = auto_review(root, enabled_policy)
+            self.assertFalse(not_wt.passed)
+            self.assertIn("active autonomous worktree", not_wt.message)
+            self.assertIn("fix:", not_wt.message)
+
+            # Stopped session / AUTO_STOP fails closed
+            auto_stop(root, reason="kill switch")
+            stopped = auto_review(root, enabled_policy)
+            self.assertFalse(stopped.passed)
+            self.assertIn("stopped", stopped.message)
+            self.assertIn("fix:", stopped.message)
+
+        # CI-only review_gates skips local reviewer cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                root, wt_root, _ = _setup_auto_review_worktree(
+                    base,
+                    reviewers={},
+                    review_gates=["ci"],
+                )
+                ci_policy = _make_policy(
+                    enabled=True,
+                    executor="anthropic/claude-sonnet-4",
+                    reviewers={},
+                    review_gates=["ci"],
+                )
+                ci_res = auto_review(wt_root, ci_policy)
+                self.assertTrue(ci_res.passed, ci_res.message)
+                self.assertIn("local review gate skipped", ci_res.message)
+                self.assertIn("ai-guard/review", ci_res.message)
+                self.assertFalse(review_path(wt_root).exists())
+                log_lines = auto_log_path(root, load_auto_state(root).run_id).read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any(json.loads(line)["event"] == "auto_review_skipped" for line in log_lines))
+            finally:
+                _make_writable_tree(base)
+
+        # Same-vendor reviewer and missing REPORT.md fail closed without leaving phase=review on config error
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                _root, wt_root, _ = _setup_auto_review_worktree(
+                    base,
+                    reviewers={"openai/gpt-5": ["codex", "exec"]},
+                )
+                same_vendor_policy = _make_policy(
+                    enabled=True,
+                    executor="anthropic/claude-sonnet-4",
+                    reviewers={"anthropic/claude-opus-4": ["claude", "-p"]},
+                    review_gates=["local"],
+                )
+                sv_res = auto_review(wt_root, same_vendor_policy)
+                self.assertFalse(sv_res.passed)
+                self.assertIn("cross-vendor reviewer", sv_res.message)
+                self.assertIn("fix:", sv_res.message)
+                self.assertEqual(load_state(wt_root).phase, "execute")
+
+                missing_rep = auto_review(wt_root, _make_policy(enabled=True))
+                self.assertFalse(missing_rep.passed)
+                self.assertIn("REPORT.md", missing_rep.message)
+                self.assertIn("fix:", missing_rep.message)
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_review_stdin_and_bundle_path_placeholder_write_review_and_lock_pre_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                fake_script = _write_fake_reviewer_script(base / "fake_reviewer.py")
+                root, wt_root, policy = _setup_auto_review_worktree(
+                    base,
+                    reviewers={"openai/gpt-5": [sys.executable, str(fake_script)]},
+                )
+                fp = _write_fresh_report(wt_root)
+
+                # Seed prior consecutive_failures=2 to confirm passing review resets it to 0
+                pre_auto = load_auto_state(root)
+                tasks = dict(pre_auto.tasks)
+                tasks["docs/specs/feat.md"] = replace(
+                    tasks["docs/specs/feat.md"],
+                    consecutive_failures=2,
+                )
+                save_auto_state(root, replace(pre_auto, tasks=tasks))
+
+                with mock.patch.dict(os.environ, {"FAKE_REVIEW_MODE": "pass"}, clear=False):
+                    res = auto_review(wt_root, policy)
+                self.assertTrue(res.passed, res.message)
+                self.assertIn("openai/gpt-5", res.message)
+                self.assertIn("ai-guard auto ship", res.message)
+                self.assertTrue(review_bundle_path(wt_root).is_file())
+                self.assertTrue(review_path(wt_root).is_file())
+
+                verdict = read_review_verdict(wt_root)
+                self.assertEqual(verdict.verdict, "pass")
+                self.assertEqual(verdict.reviewer, "openai/gpt-5")
+                self.assertEqual(verdict.diff_sha256, fp)
+
+                wt_state = load_state(wt_root)
+                self.assertEqual(wt_state.phase, "review")
+                self.assertTrue(wt_state.auto)
+                self.assertEqual(check_review_gate(wt_root, wt_state, fp), ())
+
+                after_auto = load_auto_state(root)
+                self.assertEqual(after_auto.tasks["docs/specs/feat.md"].consecutive_failures, 0)
+
+                # PreEdit denies agent edits to .verify/REVIEW.md while state.auto == True
+                pre_edit_dec = evaluate_pre_edit(
+                    Event(kind="PreEdit", repo_root=str(wt_root), paths=(".verify/REVIEW.md",)),
+                    policy,
+                )
+                self.assertEqual(pre_edit_dec.action, "deny")
+                self.assertIn("ai-guard auto review", pre_edit_dec.reason)
+
+                # Placeholder {bundle_path} + fenced markdown stdout also succeeds
+                placeholder_policy = _make_policy(
+                    enabled=True,
+                    executor="anthropic/claude-sonnet-4",
+                    reviewers={
+                        "openai/gpt-5": [sys.executable, str(fake_script), "{bundle_path}"]
+                    },
+                )
+                with mock.patch.dict(os.environ, {"FAKE_REVIEW_MODE": "fenced"}, clear=False):
+                    res2 = auto_review(wt_root, placeholder_policy)
+                self.assertTrue(res2.passed, res2.message)
+                self.assertEqual(read_review_verdict(wt_root).verdict, "pass")
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_review_failures_resume_then_park_stuck_with_gh_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                fake_script = _write_fake_reviewer_script(base / "fake_reviewer.py")
+                root, wt_root, policy = _setup_auto_review_worktree(
+                    base,
+                    reviewers={"openai/gpt-5": [sys.executable, str(fake_script)]},
+                    budgets={
+                        "max_task_consecutive_failures": 3,
+                        "max_run_consecutive_failures": 5,
+                    },
+                    issue_on_stuck=True,
+                )
+                _write_fresh_report(wt_root)
+
+                # 1st failure: verdict=fail -> does not write REVIEW.md, increments failures to 1, calls task_resume
+                with mock.patch.dict(os.environ, {"FAKE_REVIEW_MODE": "fail"}, clear=False):
+                    fail_res = auto_review(wt_root, policy)
+                self.assertFalse(fail_res.passed)
+                self.assertIn("Missing edge case test", fail_res.message)
+                self.assertIn("fix:", fail_res.message)
+                self.assertFalse(review_path(wt_root).exists())
+                self.assertEqual(load_state(wt_root).phase, "execute")
+                self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].consecutive_failures, 1)
+
+                # 2nd failure: wrong fingerprint -> increments to 2, calls task_resume
+                with mock.patch.dict(os.environ, {"FAKE_REVIEW_MODE": "wrong_fp"}, clear=False):
+                    fp_res = auto_review(wt_root, policy)
+                self.assertFalse(fp_res.passed)
+                self.assertIn("diff_sha256", fp_res.message)
+                self.assertEqual(load_state(wt_root).phase, "execute")
+                self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].consecutive_failures, 2)
+
+                # 3rd failure hits max_task_consecutive_failures=3 -> skips task_resume, parks stuck, preserves worktree
+                fake_proc = subprocess.CompletedProcess(
+                    args=["gh"],
+                    returncode=0,
+                    stdout="https://github.com/OWNER/REPO/issues/99\n",
+                    stderr="",
+                )
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _fake_which(name: str) -> str | None:
+                    if name == "gh":
+                        return "/usr/bin/gh"
+                    return real_which(name)
+
+                def _fake_run(cmd: object, *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        return fake_proc
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch.dict(os.environ, {"FAKE_REVIEW_MODE": "nonzero"}, clear=False),
+                    mock.patch("shutil.which", side_effect=_fake_which),
+                    mock.patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    stuck_res = auto_review(wt_root, policy)
+                self.assertFalse(stuck_res.passed)
+                self.assertIn("stuck", stuck_res.message)
+                self.assertIn("fix:", stuck_res.message)
+                self.assertEqual(load_state(wt_root).phase, "review")
+                self.assertTrue((wt_root / "src" / "feat.py").is_file())
+                final_auto = load_auto_state(root)
+                rec = final_auto.tasks["docs/specs/feat.md"]
+                self.assertEqual(rec.status, "stuck")
+                self.assertEqual(rec.consecutive_failures, 3)
+                self.assertEqual(rec.issue_url, "https://github.com/OWNER/REPO/issues/99")
+                self.assertIsNone(final_auto.active_spec)
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_review_missing_cli_timeout_bad_output_and_pre_budget_breach(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                fake_script = _write_fake_reviewer_script(base / "fake_reviewer.py")
+                root, wt_root, policy = _setup_auto_review_worktree(
+                    base,
+                    reviewers={"openai/gpt-5": [sys.executable, str(fake_script)]},
+                    budgets={
+                        "max_task_consecutive_failures": 10,
+                        "max_run_consecutive_failures": 10,
+                        "reviewer_timeout_seconds": 5,
+                    },
+                )
+                _write_fresh_report(wt_root)
+
+                # Missing reviewer CLI on PATH
+                missing_policy = _make_policy(
+                    enabled=True,
+                    executor="anthropic/claude-sonnet-4",
+                    reviewers={"openai/gpt-5": ["nonexistent-reviewer-cli-xyz"]},
+                    budgets={"max_task_consecutive_failures": 10},
+                )
+                miss_res = auto_review(wt_root, missing_policy)
+                self.assertFalse(miss_res.passed)
+                self.assertIn("not found on PATH", miss_res.message)
+                self.assertIn("fix:", miss_res.message)
+                self.assertEqual(load_state(wt_root).phase, "execute")
+
+                # TimeoutExpired (only fail on reviewer invocation, allow git subprocesses)
+                real_run = subprocess.run
+
+                def _timeout_reviewer_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and any(str(fake_script) in str(arg) for arg in cmd):
+                        raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=5)
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                with mock.patch("subprocess.run", side_effect=_timeout_reviewer_run):
+                    to_res = auto_review(wt_root, policy)
+                self.assertFalse(to_res.passed)
+                self.assertIn("timed out", to_res.message)
+                self.assertIn("fix:", to_res.message)
+
+                # Malformed stdout & spoofed same-vendor front-matter
+                for mode in ("bad_fm", "bad_verdict", "same_vendor"):
+                    with self.subTest(mode=mode), mock.patch.dict(
+                        os.environ, {"FAKE_REVIEW_MODE": mode}, clear=False
+                    ):
+                        bad_res = auto_review(wt_root, policy)
+                        self.assertFalse(bad_res.passed)
+                        self.assertIn("invalid reviewer output", bad_res.message)
+                        self.assertIn("fix:", bad_res.message)
+                        self.assertFalse(review_path(wt_root).exists())
+
+                # Pre-existing run/task budget breach parks stuck before running reviewer
+                pre_auto = load_auto_state(root)
+                save_auto_state(
+                    root,
+                    replace(pre_auto, run_tasks_completed=policy.autonomy.budgets.max_run_tasks),
+                )
+                budget_res = auto_review(wt_root, policy)
+                self.assertFalse(budget_res.passed)
+                self.assertIn("budget", budget_res.message)
+                self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].status, "stuck")
+            finally:
+                _make_writable_tree(base)
 
 
 if __name__ == "__main__":

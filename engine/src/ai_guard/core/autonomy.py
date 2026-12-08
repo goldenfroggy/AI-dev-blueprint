@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -18,6 +19,8 @@ from ai_guard.core.backlog import (
     is_dependency_satisfied,
     load_backlog,
 )
+from ai_guard.core.fingerprint import compute_tree_fingerprint
+from ai_guard.core.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from ai_guard.core.gitutil import (
     GitError,
     add_worktree,
@@ -32,7 +35,13 @@ from ai_guard.core.globs import normalize_path
 from ai_guard.core.guardrails import get_protected_patterns
 from ai_guard.core.lock import lock_repo, unlock_repo
 from ai_guard.core.policy import Policy, ReviewerCommandConfig
-from ai_guard.core.review import extract_vendor
+from ai_guard.core.review import (
+    ReviewError,
+    ReviewVerdict,
+    extract_vendor,
+    review_bundle_path,
+    review_path,
+)
 from ai_guard.core.spec_gate import SpecError, TouchRule, load_spec
 from ai_guard.core.state import (
     AutoState,
@@ -43,6 +52,7 @@ from ai_guard.core.state import (
     clear_auto_stop,
     is_auto_stop_set,
     load_auto_state,
+    load_state,
     read_auto_stop_reason,
     save_auto_state,
     save_state,
@@ -52,6 +62,8 @@ from ai_guard.core.task import (
     generate_task_id,
     resolve_spec_rel_path,
     resolve_worktree_allocation,
+    task_resume,
+    task_review,
 )
 
 AUTONOMY_DISABLED_MESSAGE = (
@@ -1177,4 +1189,508 @@ def auto_status(repo_root: Path, policy: Policy) -> AutoCommandResult:
         message="\n".join(lines),
         warnings=tuple(warnings),
         auto_state=auto_state,
+    )
+
+
+_OUTER_FENCE_RE = re.compile(r"^(`{3,})[^\n]*\n([\s\S]*?)\n\1\s*$")
+
+
+def _unwrap_markdown_fence(raw: str) -> str:
+    stripped = raw.strip()
+    match = _OUTER_FENCE_RE.match(stripped)
+    if match:
+        inner = match.group(2).strip()
+        if inner.startswith("---"):
+            return inner
+    return stripped
+
+
+def parse_reviewer_stdout(
+    stdout: str,
+    *,
+    expected_fingerprint: str,
+    configured_reviewer: str,
+    executor: str,
+) -> ReviewVerdict:
+    """Parse and validate headless reviewer stdout into a ReviewVerdict."""
+    unwrapped = _unwrap_markdown_fence(stdout)
+    if not unwrapped:
+        raise ReviewError("reviewer produced empty output")
+
+    try:
+        data, body = parse_frontmatter(unwrapped)
+    except FrontmatterError as exc:
+        raise ReviewError(f"invalid reviewer front-matter: {exc}") from exc
+
+    verdict = data.get("verdict")
+    if not isinstance(verdict, str) or verdict not in ("pass", "fail"):
+        raise ReviewError(
+            f"invalid reviewer verdict {verdict!r} (expected 'pass' or 'fail')"
+        )
+
+    diff_sha256 = data.get("diff_sha256")
+    if not isinstance(diff_sha256, str) or not diff_sha256:
+        raise ReviewError("reviewer output missing string key 'diff_sha256'")
+    if diff_sha256 != expected_fingerprint:
+        raise ReviewError(
+            f"reviewer diff_sha256 ({diff_sha256}) does not match expected fingerprint ({expected_fingerprint})"
+        )
+
+    exec_vendor = extract_vendor(executor)
+    claimed_raw = data.get("reviewer")
+    if claimed_raw is not None and not isinstance(claimed_raw, str):
+        raise ReviewError("reviewer front-matter 'reviewer' must be a string")
+
+    claimed = claimed_raw.strip() if isinstance(claimed_raw, str) else ""
+    if claimed:
+        claimed_vendor = extract_vendor(claimed)
+        if claimed_vendor is not None and exec_vendor is not None and claimed_vendor == exec_vendor:
+            raise ReviewError(
+                f"reviewer ({claimed}) shares vendor {exec_vendor!r} with executor ({executor})"
+            )
+        effective_reviewer = claimed if _is_valid_vendor_model(claimed) else configured_reviewer
+    else:
+        effective_reviewer = configured_reviewer
+
+    effective_vendor = extract_vendor(effective_reviewer)
+    if effective_vendor is not None and exec_vendor is not None and effective_vendor == exec_vendor:
+        raise ReviewError(
+            f"reviewer ({effective_reviewer}) shares vendor {exec_vendor!r} with executor ({executor})"
+        )
+
+    return ReviewVerdict(
+        verdict=verdict,
+        reviewer=effective_reviewer,
+        diff_sha256=diff_sha256,
+        body=body,
+    )
+
+
+def _write_validated_review(repo_root: Path, verdict: ReviewVerdict) -> Path:
+    target = review_path(repo_root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    header = dump_frontmatter(
+        {
+            "verdict": verdict.verdict,
+            "reviewer": verdict.reviewer or "unknown",
+            "diff_sha256": verdict.diff_sha256,
+        }
+    )
+    body = verdict.body.strip("\r\n")
+    if not body:
+        body = "## Findings\nNo blocking findings."
+    with target.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(header + body + "\n")
+    return target
+
+
+def _summarize_output(text: str, *, max_lines: int = 6, max_chars: int = 400) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "no output"
+    snippet = " | ".join(lines[-max_lines:])
+    if len(snippet) > max_chars:
+        snippet = "..." + snippet[-(max_chars - 3) :]
+    return snippet
+
+
+def _invoke_reviewer_command(
+    repo_root: Path,
+    reviewer: ReviewerCommandConfig,
+    bundle_path: Path,
+    *,
+    timeout_seconds: int,
+) -> tuple[str | None, str | None]:
+    executable = shutil.which(reviewer.argv[0])
+    if executable is None:
+        return (
+            None,
+            f"reviewer CLI {reviewer.argv[0]!r} for {reviewer.id} not found on PATH; "
+            f"fix: install {reviewer.argv[0]!r} or update 'autonomy.reviewers' in .blueprint.json",
+        )
+
+    used_placeholder = any("{bundle_path}" in arg for arg in reviewer.argv[1:])
+    bundle_str = str(bundle_path.resolve())
+    cmd = [executable, *(arg.replace("{bundle_path}", bundle_str) for arg in reviewer.argv[1:])]
+
+    try:
+        if used_placeholder:
+            proc = subprocess.run(
+                cmd,
+                cwd=repo_root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        else:
+            bundle_text = bundle_path.read_text(encoding="utf-8")
+            proc = subprocess.run(
+                cmd,
+                cwd=repo_root,
+                input=bundle_text,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                timeout=timeout_seconds,
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        return (
+            None,
+            f"reviewer {reviewer.id} timed out after {timeout_seconds}s; "
+            "fix: re-run 'ai-guard auto review' or increase 'autonomy.budgets.reviewer_timeout_seconds'",
+        )
+    except OSError as exc:
+        return (
+            None,
+            f"failed to execute reviewer {reviewer.id} ({exc}); "
+            "fix: verify 'autonomy.reviewers' command in .blueprint.json",
+        )
+
+    if proc.returncode != 0:
+        detail = _summarize_output(proc.stderr or proc.stdout)
+        return (
+            None,
+            f"reviewer {reviewer.id} exited with code {proc.returncode} ({detail}); "
+            "fix: check reviewer CLI credentials/output and re-run 'ai-guard auto review'",
+        )
+
+    return proc.stdout, None
+
+
+def _handle_auto_review_failure(
+    repo_root: Path,
+    policy: Policy,
+    auto_state: AutoState,
+    task_rec: AutoTaskRecord,
+    *,
+    spec_key: str,
+    task_id: str | None,
+    reason: str,
+    fix_hint: str,
+    findings_body: str = "",
+    extra_warnings: tuple[str, ...] = (),
+    now: datetime,
+) -> AutoCommandResult:
+    ts = _utc_now_iso(now)
+    next_failures = task_rec.consecutive_failures + 1
+    max_failures = policy.autonomy.budgets.max_task_consecutive_failures
+
+    tasks = dict(auto_state.tasks)
+    tasks[spec_key] = replace(
+        task_rec,
+        consecutive_failures=next_failures,
+        updated=ts,
+    )
+    updated = replace(auto_state, tasks=tasks)
+    save_auto_state(repo_root, updated)
+
+    append_auto_log(
+        repo_root,
+        run_id=updated.run_id,
+        event="auto_review_fail",
+        spec=spec_key,
+        task_id=task_id,
+        detail=f"{reason} (failures={next_failures}/{max_failures})",
+        now=now,
+    )
+
+    if next_failures >= max_failures:
+        park_reason = (
+            f"review failed {next_failures}/{max_failures} consecutive time(s): {reason}"
+        )
+        parked_state, park_warnings = park_task_stuck(
+            repo_root,
+            policy,
+            spec=spec_key,
+            reason=park_reason,
+            now=now,
+        )
+        msg_lines = [
+            f"Autonomous review failed ({next_failures}/{max_failures}): {reason}",
+        ]
+        if findings_body:
+            msg_lines.append(findings_body)
+        msg_lines.append(
+            f"Task {spec_key} parked as stuck (worktree and branch preserved); "
+            f"fix: inspect findings/worktree and run 'ai-guard auto resume --spec {spec_key}'."
+        )
+        return AutoCommandResult(
+            passed=False,
+            message="\n".join(msg_lines),
+            warnings=tuple((*extra_warnings, *park_warnings)),
+            auto_state=parked_state,
+        )
+
+    resume_res = task_resume(repo_root)
+    warnings = list(extra_warnings)
+    if not resume_res.passed:
+        warnings.append(f"warning: task_resume failed: {resume_res.message}")
+    msg_lines = [
+        f"Autonomous review failed ({next_failures}/{max_failures}): {reason}",
+    ]
+    if findings_body:
+        msg_lines.append(findings_body)
+    msg_lines.append(f"fix: {fix_hint}")
+    return AutoCommandResult(
+        passed=False,
+        message="\n".join(msg_lines),
+        warnings=tuple(warnings),
+        auto_state=updated,
+    )
+
+
+def auto_review(
+    repo_root: Path,
+    policy: Policy,
+    *,
+    now: datetime | None = None,
+) -> AutoCommandResult:
+    """Run headless cross-vendor review and write .verify/REVIEW.md from validated stdout."""
+    if not policy.autonomy.enabled:
+        return AutoCommandResult(passed=False, message=AUTONOMY_DISABLED_MESSAGE)
+
+    auto_state = load_auto_state(repo_root)
+    stopped, stop_reason = is_session_stopped(repo_root, auto_state)
+    if stopped:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous session is stopped ({stop_reason}); "
+                "fix: ask a human to run 'ai-guard auto resume' or 'ai-guard auto start'"
+            ),
+        )
+    if not auto_state.active:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                "no active autonomous session; "
+                "fix: ask a human to run 'ai-guard auto start'"
+            ),
+        )
+
+    state = load_state(repo_root)
+    if not state.auto or state.phase not in ("execute", "review") or state.tier != 2 or not state.spec:
+        hint = (
+            f'cd "{auto_state.active_worktree}" and run \'ai-guard auto review\''
+            if auto_state.active_worktree
+            else "run 'ai-guard auto next' to start an autonomous task"
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=f"'ai-guard auto review' must run inside an active autonomous worktree; fix: {hint}",
+        )
+
+    spec_key = normalize_path(state.spec)
+    existing_rec = auto_state.tasks.get(spec_key)
+    if (
+        (auto_state.active_spec is not None and auto_state.active_spec != spec_key)
+        or (
+            auto_state.active_spec is None
+            and existing_rec is not None
+            and existing_rec.status != "in_progress"
+        )
+    ):
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"worktree spec {spec_key} is not the active autonomous task "
+                f"({auto_state.active_spec or 'none'}); "
+                "fix: run 'ai-guard auto status' to inspect active worktrees"
+            ),
+        )
+
+    dt = _utc_now(now)
+    ts = _utc_now_iso(dt)
+    run_breach = check_run_budget(auto_state, policy, now=dt)
+    if run_breach is not None:
+        parked_state, park_warnings = park_task_stuck(
+            repo_root,
+            policy,
+            spec=spec_key,
+            reason=run_breach,
+            now=dt,
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous run budget reached ({run_breach}); task {spec_key} parked as stuck; "
+                "fix: review progress and ask a human to run 'ai-guard auto start' or 'ai-guard auto resume'"
+            ),
+            warnings=park_warnings,
+            auto_state=parked_state,
+        )
+
+    task_rec = existing_rec or AutoTaskRecord(
+        status="in_progress",
+        task_id=state.task_id,
+        branch=state.worktree_branch,
+        worktree=str(repo_root.resolve()),
+        started=state.started,
+    )
+    task_breach = check_task_budget(task_rec, policy, now=dt)
+    if task_breach is not None:
+        parked_state, park_warnings = park_task_stuck(
+            repo_root,
+            policy,
+            spec=spec_key,
+            reason=task_breach,
+            now=dt,
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous task budget reached ({task_breach}); task {spec_key} parked as stuck; "
+                f"fix: inspect worktree and run 'ai-guard auto resume --spec {spec_key}'"
+            ),
+            warnings=park_warnings,
+            auto_state=parked_state,
+        )
+
+    if "local" not in policy.autonomy.review_gates:
+        append_auto_log(
+            repo_root,
+            run_id=auto_state.run_id,
+            event="auto_review_skipped",
+            spec=spec_key,
+            task_id=state.task_id,
+            detail="local review gate disabled; CI gate 'ai-guard/review' required",
+            now=dt,
+        )
+        return AutoCommandResult(
+            passed=True,
+            message="local review gate skipped; CI gate 'ai-guard/review' required",
+            auto_state=auto_state,
+        )
+
+    effective_executor = state.executor or auto_state.executor or policy.autonomy.executor
+    if extract_vendor(effective_executor) is None:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                "valid '<vendor>/<model>' executor is required for cross-vendor review; "
+                "fix: pass '--executor <vendor>/<model>' to 'ai-guard auto start' or set 'autonomy.executor' in .blueprint.json"
+            ),
+        )
+    assert effective_executor is not None
+
+    reviewer = find_cross_vendor_reviewer(policy, effective_executor)
+    if reviewer is None:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"local review gate requires a cross-vendor reviewer for executor {effective_executor!r}; "
+                "fix: configure a reviewer from a different vendor in 'autonomy.reviewers' in .blueprint.json, "
+                "or remove 'local' from 'autonomy.review_gates'"
+            ),
+        )
+
+    review_res = task_review(repo_root)
+    if not review_res.passed:
+        msg = review_res.message
+        if "fix:" not in msg.lower():
+            msg = f"{msg}; fix: run 'ai-guard verify' first"
+        return AutoCommandResult(
+            passed=False,
+            message=msg,
+            warnings=review_res.warnings,
+            auto_state=auto_state,
+        )
+
+    stdout, invoke_err = _invoke_reviewer_command(
+        repo_root,
+        reviewer,
+        review_bundle_path(repo_root),
+        timeout_seconds=policy.autonomy.budgets.reviewer_timeout_seconds,
+    )
+    if invoke_err is not None:
+        return _handle_auto_review_failure(
+            repo_root,
+            policy,
+            auto_state,
+            task_rec,
+            spec_key=spec_key,
+            task_id=state.task_id,
+            reason=invoke_err,
+            fix_hint="resolve the reviewer CLI error above and re-run 'ai-guard verify' then 'ai-guard auto review'",
+            extra_warnings=review_res.warnings,
+            now=dt,
+        )
+    assert stdout is not None
+
+    fp = compute_tree_fingerprint(repo_root)
+    try:
+        verdict = parse_reviewer_stdout(
+            stdout,
+            expected_fingerprint=fp.fingerprint,
+            configured_reviewer=reviewer.id,
+            executor=effective_executor,
+        )
+    except ReviewError as exc:
+        return _handle_auto_review_failure(
+            repo_root,
+            policy,
+            auto_state,
+            task_rec,
+            spec_key=spec_key,
+            task_id=state.task_id,
+            reason=f"invalid reviewer output ({exc})",
+            fix_hint=(
+                "ensure the reviewer prints valid YAML front-matter (verdict: pass|fail, "
+                "cross-vendor reviewer, matching diff_sha256) and re-run 'ai-guard verify' then 'ai-guard auto review'"
+            ),
+            extra_warnings=review_res.warnings,
+            now=dt,
+        )
+
+    if verdict.verdict == "fail":
+        return _handle_auto_review_failure(
+            repo_root,
+            policy,
+            auto_state,
+            task_rec,
+            spec_key=spec_key,
+            task_id=state.task_id,
+            reason=f"reviewer {verdict.reviewer} returned verdict: fail",
+            fix_hint="address the review findings above, run 'ai-guard verify', then re-run 'ai-guard auto review'",
+            findings_body=verdict.body.strip(),
+            extra_warnings=review_res.warnings,
+            now=dt,
+        )
+
+    _write_validated_review(repo_root, verdict)
+    tasks = dict(auto_state.tasks)
+    tasks[spec_key] = replace(
+        task_rec,
+        consecutive_failures=0,
+        updated=ts,
+    )
+    updated = replace(auto_state, tasks=tasks)
+    save_auto_state(repo_root, updated)
+    append_auto_log(
+        repo_root,
+        run_id=updated.run_id,
+        event="auto_review_pass",
+        spec=spec_key,
+        task_id=state.task_id,
+        detail=f"reviewer={verdict.reviewer} fingerprint={fp.fingerprint[:12]}",
+        now=dt,
+    )
+    return AutoCommandResult(
+        passed=True,
+        message=(
+            f"Autonomous review passed ({verdict.reviewer}); wrote .verify/REVIEW.md; "
+            "next: run 'ai-guard auto ship'."
+        ),
+        warnings=review_res.warnings,
+        auto_state=updated,
     )

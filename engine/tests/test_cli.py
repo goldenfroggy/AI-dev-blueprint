@@ -1787,7 +1787,7 @@ class AutoCliTests(unittest.TestCase):
                 self.assertEqual(stderr, "")
                 self.assertIn("enabled: false", stdout)
 
-                for subcmd in ("start", "next", "resume"):
+                for subcmd in ("start", "next", "review", "resume"):
                     code, stdout, stderr = _run_in_dir(root, ["auto", subcmd])
                     self.assertEqual(code, cli.EXIT_FAIL)
                     self.assertEqual(stdout, "")
@@ -1795,6 +1795,16 @@ class AutoCliTests(unittest.TestCase):
                     self.assertIn("fix:", stderr)
 
                 # Enable autonomy: missing backlog returns EXIT_CONFIG (3)
+                fake_reviewer = base / "fake_reviewer.py"
+                fake_reviewer.write_text(
+                    "import os, re, sys\n"
+                    "bundle = sys.stdin.read()\n"
+                    "m = re.search(r'^fingerprint:\\s*(\\S+)', bundle, re.M)\n"
+                    "fp = m.group(1) if m else 'missing'\n"
+                    "verdict = os.environ.get('FAKE_CLI_REVIEW_VERDICT', 'pass')\n"
+                    "sys.stdout.write(f'---\\nverdict: {verdict}\\nreviewer: openai/gpt-5\\ndiff_sha256: {fp}\\n---\\n## Findings\\nCLI check.\\n')\n",
+                    encoding="utf-8",
+                )
                 _write_blueprint(
                     root,
                     {
@@ -1802,7 +1812,7 @@ class AutoCliTests(unittest.TestCase):
                         "autonomy": {
                             "enabled": True,
                             "executor": "anthropic/claude-sonnet-4",
-                            "reviewers": {"openai/gpt-5": ["codex", "exec"]},
+                            "reviewers": {"openai/gpt-5": [sys.executable, str(fake_reviewer)]},
                         },
                     },
                 )
@@ -1860,6 +1870,46 @@ class AutoCliTests(unittest.TestCase):
                 self.assertEqual(code, cli.EXIT_OK, stderr)
                 self.assertIn("Started autonomous task", stdout)
                 self.assertIn("worktree:", stdout)
+
+                from ai_guard.core.fingerprint import compute_tree_fingerprint
+                from ai_guard.core.review import review_path
+                from ai_guard.core.state import load_auto_state, load_state
+                from ai_guard.core.verify import CheckRunResult, write_report
+
+                wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
+                (wt_root / "src").mkdir(exist_ok=True)
+                (wt_root / "src" / "feat.py").write_text("x = 1\n", encoding="utf-8")
+                fp = compute_tree_fingerprint(wt_root)
+                write_report(
+                    wt_root,
+                    engine_version=__version__,
+                    head=fp.head,
+                    fingerprint=fp.fingerprint,
+                    task=load_state(wt_root).task_id or "t1",
+                    tier="2",
+                    results=[
+                        CheckRunResult(
+                            name="pytest",
+                            argv=("pytest",),
+                            returncode=0,
+                            seconds=0.1,
+                            output_tail=(),
+                        )
+                    ],
+                )
+                with mock.patch.dict(os.environ, {"FAKE_CLI_REVIEW_VERDICT": "fail"}, clear=False):
+                    code, stdout, stderr = _run_in_dir(wt_root, ["auto", "review"])
+                self.assertEqual(code, cli.EXIT_FAIL)
+                self.assertEqual(stdout, "")
+                self.assertIn("verdict: fail", stderr)
+                self.assertIn("fix:", stderr)
+                self.assertFalse(review_path(wt_root).exists())
+
+                with mock.patch.dict(os.environ, {"FAKE_CLI_REVIEW_VERDICT": "pass"}, clear=False):
+                    code, stdout, stderr = _run_in_dir(wt_root, ["auto", "review"])
+                self.assertEqual(code, cli.EXIT_OK, stderr)
+                self.assertIn("Autonomous review passed", stdout)
+                self.assertTrue(review_path(wt_root).is_file())
 
                 code, stdout, stderr = _run_in_dir(root, ["auto", "status"])
                 self.assertEqual(code, cli.EXIT_OK, stderr)

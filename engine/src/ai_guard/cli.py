@@ -152,6 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto_start_parser = auto_sub.add_parser("start")
     auto_start_parser.add_argument("--executor", metavar="VENDOR/MODEL")
     auto_sub.add_parser("next")
+    auto_sub.add_parser("review")
     auto_sub.add_parser("status")
     auto_stop_parser = auto_sub.add_parser("stop")
     auto_stop_parser.add_argument("--reason", metavar="TEXT")
@@ -455,6 +456,7 @@ def _dispatch(
         return EXIT_OK if doctor_res.passed else EXIT_FAIL
 
     from ai_guard.core.backlog import BacklogError
+    from ai_guard.core.review import ReviewError
     from ai_guard.core.spec_gate import SpecError
     from ai_guard.core.state import StateError
     from ai_guard.core.verify import ToolMissingError
@@ -611,6 +613,7 @@ def _dispatch(
             from ai_guard.core.autonomy import (
                 auto_next,
                 auto_resume,
+                auto_review,
                 auto_start,
                 auto_status,
                 auto_stop,
@@ -621,6 +624,8 @@ def _dispatch(
                 auto_res = auto_start(repo_root, policy, executor=args.executor)
             elif args.auto_command == "next":
                 auto_res = auto_next(repo_root, policy)
+            elif args.auto_command == "review":
+                auto_res = auto_review(repo_root, policy)
             elif args.auto_command == "status":
                 auto_res = auto_status(repo_root, policy)
             elif args.auto_command == "stop":
@@ -644,7 +649,7 @@ def _dispatch(
             stream = sys.stdout if auto_res.passed else sys.stderr
             print(auto_res.message, file=stream)
             return EXIT_OK if auto_res.passed else EXIT_FAIL
-    except (BacklogError, SpecError, StateError, ToolMissingError) as exc:
+    except (BacklogError, ReviewError, SpecError, StateError, ToolMissingError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
 
