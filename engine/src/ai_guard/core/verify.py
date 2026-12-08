@@ -701,9 +701,15 @@ def run_staged_pipeline(
                     stack_result=stack_result,
                 )
         if state.tier == 2:
-            review_findings = check_review_gate(repo_root, state, fp.fingerprint)
-            if review_findings:
-                combined_findings = (*combined_findings, *review_findings)
+            skip_local_review = (
+                state.auto
+                and policy.autonomy.enabled
+                and "local" not in policy.autonomy.review_gates
+            )
+            if not skip_local_review:
+                review_findings = check_review_gate(repo_root, state, fp.fingerprint)
+                if review_findings:
+                    combined_findings = (*combined_findings, *review_findings)
 
     return StagedPipelineResult(
         passed=not has_blocking_findings(combined_findings),

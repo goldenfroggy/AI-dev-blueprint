@@ -444,3 +444,67 @@ def remove_worktree(main_repo_root: Path, worktree_path: Path) -> None:
 def delete_branch(repo_root: Path, branch: str) -> None:
     """Delete a local branch safely using `git branch -d` (never -D)."""
     run_git(["branch", "-d", branch], cwd=repo_root)
+
+
+def resolve_ref(repo_root: Path, ref: str) -> str | None:
+    """Return the resolved SHA for ref, or None if it does not resolve."""
+    result = run_git(["rev-parse", "--verify", "--quiet", ref], cwd=repo_root, check=False)
+    if result.returncode != 0:
+        return None
+    sha = result.stdout.strip()
+    return sha or None
+
+
+def stage_all_excluding_verify(repo_root: Path) -> None:
+    """Stage all working tree changes while keeping .verify/** unstaged."""
+    run_git(["add", "-A"], cwd=repo_root)
+    staged_verify = [
+        p for p in list_staged_changed_paths(repo_root) if match_glob(p, ".verify/**")
+    ]
+    if not staged_verify:
+        return
+    if has_head(repo_root):
+        run_git(["reset", "-q", "--", *staged_verify], cwd=repo_root)
+    else:
+        run_git(["rm", "--cached", "-q", "--", *staged_verify], cwd=repo_root)
+
+
+def fetch_remote_branch(repo_root: Path, remote: str, branch: str) -> str:
+    """Fetch remote branch and return its local tracking ref (or FETCH_HEAD)."""
+    run_git(["fetch", remote, branch], cwd=repo_root)
+    tracking_ref = f"refs/remotes/{remote}/{branch}"
+    if ref_exists(repo_root, tracking_ref):
+        return f"{remote}/{branch}"
+    return "FETCH_HEAD"
+
+
+def commit_staged(repo_root: Path, message: str, *, amend: bool = False) -> str:
+    """Create (or amend) a commit using git hooks (never --no-verify) and return HEAD SHA."""
+    args = ["commit", "--amend", "-m", message] if amend else ["commit", "-m", message]
+    run_git(args, cwd=repo_root)
+    sha = get_head_sha(repo_root)
+    if sha is None:
+        raise GitError("HEAD is missing after commit")
+    return sha
+
+
+def rebase_onto(repo_root: Path, upstream: str) -> tuple[bool, str]:
+    """Rebase current branch onto upstream; abort cleanly and return error detail on conflict."""
+    result = run_git(["rebase", upstream], cwd=repo_root, check=False)
+    if result.returncode == 0:
+        return True, ""
+    detail = (
+        result.stderr.strip()
+        or result.stdout.strip()
+        or f"git rebase failed (exit {result.returncode})"
+    )
+    run_git(["rebase", "--abort"], cwd=repo_root, check=False)
+    return False, detail
+
+
+def push_branch(repo_root: Path, remote: str, branch: str) -> None:
+    """Push a single branch to remote without force or tag flags."""
+    cleaned = branch.strip()
+    if not cleaned or cleaned.startswith(("-", "+")) or cleaned.startswith("refs/tags/"):
+        raise GitError(f"Refusing unsafe branch push target: {branch!r}")
+    run_git(["push", remote, cleaned], cwd=repo_root)

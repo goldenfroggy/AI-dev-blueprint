@@ -236,6 +236,67 @@ class PreShellRulesTests(unittest.TestCase):
                 )
                 self.assertEqual(neutral_dec.action, "neutral")
 
+    def test_autonomous_hard_push_blocks_in_pre_shell(self) -> None:
+        disabled_policy = _policy()
+        # Autonomy disabled -> v0.1.5 behavior: git push --force origin main stays 'ask'
+        disabled_dec = evaluate_pre_shell(
+            Event(kind="PreShell", repo_root="/repo", command="git push --force origin main"),
+            disabled_policy,
+        )
+        self.assertEqual(disabled_dec.action, "ask")
+
+        enabled_policy = parse_policy(
+            {
+                "schema_version": 1,
+                "engine": ">=0.1.6,<0.2",
+                "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+                "stacks": ["python"],
+                "harnesses": ["claude"],
+                "protected_files": [".blueprint.json"],
+                "autonomy": {"enabled": True, "base": "main", "branch_prefix": "ai/"},
+            }
+        )
+        blocked_cmds = [
+            "git push --force origin ai/feat",
+            "git push -f origin ai/feat",
+            "git push -fu origin ai/feat",
+            "git push --force-with-lease origin ai/feat",
+            "git push --force-if-includes origin ai/feat",
+            "git push origin +HEAD:main",
+            "git push origin +ai/foo",
+            "git push origin main",
+            "git push origin HEAD:main",
+            "git push origin refs/heads/main",
+            "git push --tags origin",
+            "git push origin refs/tags/v0.1.0",
+            "git push --delete origin ai/feat",
+            "git push -d origin ai/feat",
+            "git push origin :ai/feat",
+            "git push --no-verify origin ai/feat",
+            "git push -n origin ai/feat",
+            "echo ok && git push --force origin ai/feat",
+        ]
+        for cmd in blocked_cmds:
+            with self.subTest(cmd=cmd):
+                dec = evaluate_pre_shell(
+                    Event(kind="PreShell", repo_root="/repo", command=cmd),
+                    enabled_policy,
+                )
+                self.assertEqual(dec.action, "deny")
+                self.assertIn("fix:", dec.reason)
+
+        for allowed_cmd in (
+            "git push origin ai/feat",
+            "git push -u origin ai/feat",
+            "git push origin main-backup",
+        ):
+            with self.subTest(cmd=allowed_cmd):
+                dec = evaluate_pre_shell(
+                    Event(kind="PreShell", repo_root="/repo", command=allowed_cmd),
+                    enabled_policy,
+                )
+                self.assertEqual(dec.action, "ask")
+
 
 class PreEditRulesTests(unittest.TestCase):
     def test_pre_edit_locked_unlocked_adapter_and_outside_repo(self) -> None:
