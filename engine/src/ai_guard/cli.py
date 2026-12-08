@@ -147,6 +147,14 @@ def build_parser() -> argparse.ArgumentParser:
     adapters_sync = adapters_sub.add_parser("sync")
     adapters_sync.add_argument("--check", action="store_true")
 
+    auto = subparsers.add_parser("auto")
+    auto_sub = auto.add_subparsers(dest="auto_command", required=True)
+    auto_sub.add_parser("status")
+    auto_stop_parser = auto_sub.add_parser("stop")
+    auto_stop_parser.add_argument("--reason", metavar="TEXT")
+    auto_resume_parser = auto_sub.add_parser("resume")
+    auto_resume_parser.add_argument("--spec", metavar="PATH")
+
     return parser
 
 
@@ -155,6 +163,8 @@ def _command_label(args: argparse.Namespace) -> str:
         return f"task {args.task_command}"
     if args.command == "adapters":
         return f"adapters {args.adapters_command}"
+    if args.command == "auto":
+        return f"auto {args.auto_command}"
     return str(args.command)
 
 
@@ -441,6 +451,7 @@ def _dispatch(
         print(format_doctor_report(doctor_res))
         return EXIT_OK if doctor_res.passed else EXIT_FAIL
 
+    from ai_guard.core.backlog import BacklogError
     from ai_guard.core.spec_gate import SpecError
     from ai_guard.core.state import StateError
     from ai_guard.core.verify import ToolMissingError
@@ -592,7 +603,35 @@ def _dispatch(
                 return EXIT_OK
             print(format_sync_result(sync_res), file=sys.stderr)
             return EXIT_FAIL
-    except (SpecError, StateError, ToolMissingError) as exc:
+
+        if args.command == "auto":
+            from ai_guard.core.autonomy import auto_resume, auto_status, auto_stop
+
+            assert repo_root is not None and policy is not None
+            if args.auto_command == "status":
+                auto_res = auto_status(repo_root, policy)
+            elif args.auto_command == "stop":
+                auto_res = auto_stop(repo_root, reason=args.reason)
+            elif args.auto_command == "resume":
+                auto_res = auto_resume(
+                    repo_root,
+                    policy,
+                    spec=args.spec,
+                    cwd=Path.cwd(),
+                )
+            else:  # pragma: no cover
+                print(
+                    f"ai-guard {_command_label(args)}: not implemented",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+
+            for warning in auto_res.warnings:
+                print(warning, file=sys.stderr)
+            stream = sys.stdout if auto_res.passed else sys.stderr
+            print(auto_res.message, file=stream)
+            return EXIT_OK if auto_res.passed else EXIT_FAIL
+    except (BacklogError, SpecError, StateError, ToolMissingError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
 
