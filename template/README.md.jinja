@@ -89,15 +89,15 @@ Autonomous auto-PR mode is enabled (`autonomy.enabled: true`) with `merge: "manu
 3. **Authenticate a narrow GitHub credential** (`gh auth login` with a fine-grained PAT or GitHub App scoped only to this repository):
    - Grant `Contents` (Read & write), `Pull requests` (Read & write), `Issues` (Read & write), and `Metadata` (Read-only).
    - Grant **no access** to `Administration`, `Workflows`, `Secrets`, `Variables`, or `Environments`.
-4. **Configure CI secrets (when `enable_ci` and `"ci"` review gate are enabled):**
+4. **Configure CI secrets and repository workflow permissions (when `enable_ci` and `"ci"` review gate are enabled):**
    - Add repository secret `AI_REVIEW_API_KEY` (or your configured `api_key_env`) for `.github/workflows/ai-review.yml`.
-   - `.github/workflows/ai-red-main.yml` uses the default `GITHUB_TOKEN` (no extra PAT required).
+   - `.github/workflows/ai-red-main.yml` uses the default `GITHUB_TOKEN` (no extra PAT required), which requires enabling **Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests** (`can_approve_pull_request_reviews=true`) so it can open revert PRs.
 5. **Queue tasks and run a session:**
    - Add `APPROVED` Tier 2 specs to `docs/BACKLOG.md` (specs touching protected files are refused with `needs-human`).
    - Run `ai-guard doctor`, start with `ai-guard auto start`, and inspect progress with `ai-guard auto status`. Hookless harnesses follow `docs/prompts/03-autonomous.md`.
 6. **Kill switch and recovery:**
    - Run `ai-guard auto stop [--reason "..."]` at any time to halt immediately without deleting worktrees or branches.
-   - If `ai-red-main.yml` pauses autonomy on a red `main`, merge/fix the revert PR, close the `autonomy-paused` issue, and run `ai-guard auto resume [--spec PATH]`.
+   - If `ai-red-main.yml` pauses autonomy on a red `main`, close and reopen a `GITHUB_TOKEN`-created revert PR if workflows do not trigger automatically under strict rulesets, merge/fix the revert PR, close the `autonomy-paused` issue, and run `ai-guard auto resume [--spec PATH]`.
    - For human release tags, run `ai-guard unlock` → push tag → `ai-guard lock`.
 {%- endif %}
 {%- if 'antigravity' in harnesses or 'claude' in harnesses or 'gemini_cli' in harnesses or 'codex' in harnesses or 'cursor' in harnesses or 'opencode' in harnesses %}

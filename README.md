@@ -28,7 +28,7 @@ AI coding agents drift in long contexts, take shortcuts (skipped tests, lint sup
 - **Actionable diagnostics:** Every blocking error, hook denial, drift failure, and `doctor` check outputs a concrete `fix:` command or next step.
 
 > [!NOTE]
-> **Threat model & human-in-the-loop:** Designed for cooperative-but-unreliable agents running as your OS user. The human retains authority over spec approval, task boundaries (`task start` / `task done`), protected-file unlocks (`ai-guard unlock`), git commits, and pushes.
+> **Threat model & human-in-the-loop:** Designed for cooperative-but-unreliable agents running as your OS user. The human retains authority over spec approval, task boundaries (`task start` / `task done`), protected-file unlocks (`ai-guard unlock`), git commits, and pushes. Opt-in autonomous mode ([ADR 0009](docs/adr/0009-autonomous-mode.md), off by default) requires human `ai-guard auto start` per session and moves the enforcement boundary server-side via GitHub Rulesets, a narrow repository credential, `ai-guard/review`, and `ai-red-main`.
 
 ---
 
@@ -71,8 +71,8 @@ flowchart LR
 | **L2** | Harness hooks / plugin via adapters | Yes | Real-time `PreEdit`, `PreShell`, `PostEdit`, and `Stop` enforcement |
 | **L3** | Harness permission settings (user-level) | Yes | Extra confirmation prompts for mutating commands |
 | **L4** | `ai-guard verify` | No | Local stack checks, scope gate, and `.verify/REPORT.md` attestation |
-| **L5** | Pre-commit `ai-guard check --staged` | No | **Floor:** re-runs guardrails, fast checks, and attestation gates |
-| **L6** | CI `ai-guard ci` | No | **Floor:** full server-side verification on every PR / push |
+| **L5** | Pre-commit `ai-guard check --staged` (plus opt-in pre-push `check --pre-push`) | No | **Floor:** re-runs guardrails, fast checks, attestation gates, and local push blocks |
+| **L6** | CI `ai-guard ci` (plus opt-in `ai-guard/review`, `ai-red-main`, GitHub Rulesets) | No | **Floor:** full server-side verification and autonomous PR/branch enforcement |
 
 ---
 
@@ -107,7 +107,7 @@ flowchart LR
 
 - **Pin a specific template release:**
   ```sh
-  copier copy --trust --vcs-ref template-v0.1.6 https://github.com/goldenfroggy/AI-guard my-project
+  copier copy --trust --vcs-ref template-v0.1.7 https://github.com/goldenfroggy/AI-guard my-project
   ```
 - **Upgrade `ai-guard` patch releases (zero friction, no `copier update`):**
   ```sh
@@ -159,6 +159,7 @@ Select one or combine multiple stacks in Copier (for example `python + typescrip
 - **Tier 1 (micro task):** `ai-guard task start --micro [--worktree]` → implement with TDD + `ai-guard verify` → human reviews diff & commits → `ai-guard task done`.
 - **Tier 2 (spec task):** Draft and approve `docs/specs/<feature>.md` (`status: APPROVED`) → `ai-guard task start docs/specs/<feature>.md [--worktree]` → implement within declared `touch:` scope + `ai-guard verify` → `ai-guard task review` → fresh cross-vendor Reviewer writes `.verify/REVIEW.md` → human commits → `ai-guard task done [--worktree TARGET]`.
 - **Parallel isolated tasks:** Pass `--worktree` to `task start` to isolate each task in a sibling `<parent>/<repo>-worktrees/<task_id>` worktree on branch `task/<task_id>` with its own `state.json` and OS lock.
+- **Autonomous mode (opt-in):** Enable `enable_autonomy` in Copier (`autonomy.enabled: true`), list `APPROVED` Tier 2 specs in `docs/BACKLOG.md`, start with human-only `ai-guard auto start` (`auto resume` after stops), loop `auto next` -> TDD + `verify` -> `auto review` -> `auto ship` (rebase, 5 `AI-*` trailers, `ai/*` PR + optional auto-merge), and halt anytime with `ai-guard auto stop`.
 
 ---
 
@@ -171,17 +172,20 @@ Select one or combine multiple stacks in Copier (for example `python + typescrip
 | :--- | :--- | :--- |
 | `ai-guard --version` | Any | Print the installed engine version |
 | `ai-guard doctor [--ci]` | Any | Report environment health, toolchains, harness hook wiring, and active layers |
-| `ai-guard check --working \| --staged \| --range A...B` | Any | Run diff guardrails (`--staged` runs the full pre-commit pipeline) |
+| `ai-guard check --working \| --staged \| --range A...B \| --pre-push` | Any | Run diff guardrails (`--staged` runs the pre-commit pipeline; `--pre-push` runs opt-in autonomous push checks) |
 | `ai-guard lock` | Any | Apply OS read-only lock to protected files |
 | `ai-guard unlock` | Human | Remove OS read-only lock before editing protected config or running `copier update` |
 | `ai-guard status` | Any | Print lock status and active task state |
 | `ai-guard verify [--fast] [--runtime] [--no-report]` | Any | Run stack checks, scope gates, and write `.verify/REPORT.md` |
-| `ai-guard ci --base REF` | CI | Full server-side enforcement pipeline |
+| `ai-guard ci --base REF [--head-ref BRANCH]` | CI | Full server-side enforcement pipeline (includes autonomous PR checks on `branch_prefix` PRs) |
 | `ai-guard task start <SPEC \| --micro> [--executor VENDOR/MODEL] [--worktree]` | Human | Enter execute phase (optionally in an isolated sibling worktree) |
 | `ai-guard task review` | Any | Generate `.verify/REVIEW_BUNDLE.md` and enter review phase |
 | `ai-guard task resume` | Any | Return from `review` to `execute` phase |
 | `ai-guard task done [--abort] [--worktree TARGET]` | Human | Clean `.verify/`, remove managed worktree (if used), and return to `idle` |
 | `ai-guard task status` | Any | Print current task phase, spec, and worktree info |
+| `ai-guard auto start [--executor VENDOR/MODEL] \| resume [--spec PATH]` | Human | Start or resume an opt-in autonomous auto-PR session |
+| `ai-guard auto next \| review \| ship \| status \| stop` | Any | Cycle queued specs, run headless cross-vendor review, ship `ai/*` PRs, inspect state, or trigger kill switch |
+| `ai-guard auto ci-review --base REF --head-ref BRANCH [--pr N] [--comment]` | CI | Run headless cross-vendor CI review and post `ai-guard/review` status |
 | `ai-guard adapters sync [--check]` | Human / CI | Generate or drift-check harness adapter files |
 | `ai-guard hook <HARNESS> <EVENT>` | Harness | Internal hook entrypoint reading stdin JSON and returning stdout JSON |
 
@@ -191,7 +195,7 @@ Select one or combine multiple stacks in Copier (for example `python + typescrip
 
 ## Documentation
 
-Start with **[Architecture()](docs/ARCHITECTURE.md)** for system context, invariants, threat model, enforcement layers, and known limitations.
+Start with **[ARCHITECTURE.md](docs/ARCHITECTURE.md)** for system context, invariants, threat model, enforcement layers, and known limitations.
 
 ### Component Specifications
 
@@ -199,11 +203,12 @@ Start with **[Architecture()](docs/ARCHITECTURE.md)** for system context, invari
 | :--- | :--- |
 | **Core & Guardrails** | [Engine CLI & Policy](docs/specs/engine-cli.md) · [Guardrails & Lock](docs/specs/guardrails-lock.md) · [Verify & Attestation](docs/specs/verify-attestation.md) · [CI](docs/specs/ci.md) |
 | **Task Workflow** | [Task Workflow](docs/specs/task-workflow.md) · [Isolated Worktrees](docs/specs/task-worktree.md) |
+| **Autonomous Mode** | [Autonomous Mode (Local)](docs/specs/autonomy.md) · [Autonomous Mode (CI & Server Gates)](docs/specs/autonomy-ci.md) |
 | **Adapters & Template** | [Adapters (Core)](docs/specs/adapters.md) · [Adapters (Extended)](docs/specs/adapters-extended.md) · [Template](docs/specs/template.md) |
 | **Stacks & Quality Gates** | [TypeScript Stack](docs/specs/stack-typescript.md) · [C# Stack](docs/specs/stack-csharp.md) · [Media Stack](docs/specs/stack-media.md) · [Clean-Code Gates](docs/specs/clean-code-gates.md) |
 
 <details>
-<summary>Architecture Decision Records (ADR 0001–0008)</summary>
+<summary>Architecture Decision Records (ADR 0001–0009)</summary>
 
 - [ADR 0001 — Core + harness adapters inside the hybrid monorepo](docs/adr/0001-core-adapters-monorepo.md)
 - [ADR 0002 — Harness-independent enforcement floor](docs/adr/0002-enforcement-floor.md)
@@ -213,6 +218,7 @@ Start with **[Architecture()](docs/ARCHITECTURE.md)** for system context, invari
 - [ADR 0006 — Staging-stable tree fingerprint](docs/adr/0006-attestation-fingerprint.md)
 - [ADR 0007 — Stdlib-parsable spec front-matter](docs/adr/0007-spec-front-matter.md)
 - [ADR 0008 — Human-only commands through harness approval prompts](docs/adr/0008-human-only-commands.md)
+- [ADR 0009 — Optional autonomous mode (auto-PR)](docs/adr/0009-autonomous-mode.md)
 
 </details>
 
