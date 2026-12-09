@@ -263,6 +263,92 @@ class CiTests(unittest.TestCase):
             self.assertIn("check failed: vulture", formatted)
             self.assertIn("fix:", formatted)
 
+    def test_ci_head_ref_runs_autonomous_pr_gate_and_passes_through_human_pr(
+        self,
+    ) -> None:
+        from ai_guard.core.fingerprint import compute_range_fingerprint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / ".blueprint.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "engine": ">=0.1.6,<0.2",
+                        "engine_source": "git+https://github.com/OWNER/ai-dev-blueprint",
+                        "stacks": [],
+                        "harnesses": [],
+                        "protected_files": [".blueprint.json", "pyproject.toml"],
+                        "autonomy": {
+                            "enabled": True,
+                            "base": "main",
+                            "branch_prefix": "ai/",
+                            "review_gates": ["ci"],
+                            "executor": "anthropic/claude-sonnet-4",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy = load_policy(root)
+            (root / "pyproject.toml").write_text("v = 1\n", encoding="utf-8")
+            (root / "docs" / "specs").mkdir(parents=True)
+            (root / "docs" / "specs" / "feat.md").write_text(
+                "---\nstatus: APPROVED\ntier: 2\ntouch:\n  - +src/feat.py\n---\n# Feat\n",
+                encoding="utf-8",
+            )
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "base")
+            _run_git(root, "branch", "-M", "main")
+
+            _run_git(root, "checkout", "-b", "ai/t1")
+            (root / "src").mkdir()
+            (root / "src" / "feat.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "feat")
+            fp = compute_range_fingerprint(root, "main", "HEAD").fingerprint
+            _run_git(
+                root,
+                "commit",
+                "--amend",
+                "-m",
+                (
+                    "auto(t1): Feat\n\n"
+                    "AI-Task: t1\n"
+                    "AI-Spec: docs/specs/feat.md\n"
+                    "AI-Executor: anthropic/claude-sonnet-4\n"
+                    "AI-Reviewer: ci-pending\n"
+                    f"AI-Fingerprint: {fp}"
+                ),
+            )
+
+            # Valid ai/* PR passes via CLI (--head-ref and GITHUB_HEAD_REF)
+            code, stdout, stderr = _run_cli(
+                root, ["ci", "--base", "main", "--head-ref", "ai/t1"]
+            )
+            self.assertEqual(code, cli.EXIT_OK, stdout + stderr)
+            self.assertIn("ci passed:", stdout)
+
+            with mock.patch.dict(os.environ, {"GITHUB_HEAD_REF": "ai/t1"}, clear=False):
+                code_env, stdout_env, _err = _run_cli(root, ["ci", "--base", "main"])
+            self.assertEqual(code_env, cli.EXIT_OK, stdout_env)
+
+            # Tamper with commit trailers -> ai-guard ci fails with fix:
+            _run_git(root, "commit", "--amend", "-m", "tampered without trailers")
+            code_bad, stdout_bad, _err = _run_cli(
+                root, ["ci", "--base", "main", "--head-ref", "ai/t1"]
+            )
+            self.assertEqual(code_bad, cli.EXIT_FAIL)
+            self.assertIn("[auto-trailer]", stdout_bad)
+            self.assertIn("fix:", stdout_bad)
+
+            # Same commit on a human branch passes autonomous gate
+            code_human, stdout_human, _err = _run_cli(
+                root, ["ci", "--base", "main", "--head-ref", "feat/human"]
+            )
+            self.assertEqual(code_human, cli.EXIT_OK, stdout_human)
+
 
 if __name__ == "__main__":
     unittest.main()

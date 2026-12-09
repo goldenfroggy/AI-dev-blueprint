@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -34,8 +35,9 @@ from ai_guard.core.autonomy import (
     parse_reviewer_stdout,
 )
 from ai_guard.core.backlog import BacklogError
+from ai_guard.core.ci_review import RemoteProbeError, verify_autonomous_pr
 from ai_guard.core.events import Event
-from ai_guard.core.fingerprint import compute_tree_fingerprint
+from ai_guard.core.fingerprint import compute_range_fingerprint, compute_tree_fingerprint
 from ai_guard.core.gitutil import ZERO_SHA, add_worktree, get_head_sha
 from ai_guard.core.guardrails import check_pre_push, has_blocking_findings
 from ai_guard.core.policy import Policy, parse_policy
@@ -495,9 +497,26 @@ class GlobOverlapTests(unittest.TestCase):
         )
 
 
+def _patch_healthy_remote() -> contextlib.ExitStack:
+    stack = contextlib.ExitStack()
+    stack.enter_context(
+        mock.patch(
+            "ai_guard.core.ci_review.check_github_base_protection",
+            return_value=(True, "ok", None),
+        )
+    )
+    stack.enter_context(
+        mock.patch(
+            "ai_guard.core.ci_review.check_remote_autonomy_pause",
+            return_value=(False, None, None),
+        )
+    )
+    return stack
+
+
 class AutoStartAndNextTests(unittest.TestCase):
     def test_auto_start_preconditions_and_history_preservation(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             root = base / "repo"
             root.mkdir()
@@ -608,7 +627,7 @@ class AutoStartAndNextTests(unittest.TestCase):
             self.assertIn("already active", dup_res.message)
 
     def test_auto_next_worktree_dependencies_needs_human_and_completion(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             root = base / "repo"
             root.mkdir()
@@ -741,7 +760,7 @@ class AutoStartAndNextTests(unittest.TestCase):
                 _make_writable_tree(base)
 
     def test_auto_next_branch_collision_suffix_and_run_budget_stop(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             root = base / "repo"
             root.mkdir()
@@ -1005,11 +1024,12 @@ def _setup_auto_review_worktree(
         budgets=budgets,
         issue_on_stuck=issue_on_stuck,
     )
-    t0 = datetime(2026, 12, 8, 16, 0, tzinfo=timezone.utc)
-    start_res = auto_start(root, policy, now=t0)
-    assert start_res.passed, start_res.message
-    next_res = auto_next(root, policy, now=t0)
-    assert next_res.passed, next_res.message
+    t0 = datetime.now(timezone.utc)
+    with _patch_healthy_remote():
+        start_res = auto_start(root, policy, now=t0)
+        assert start_res.passed, start_res.message
+        next_res = auto_next(root, policy, now=t0)
+        assert next_res.passed, next_res.message
     wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
     (wt_root / "src").mkdir(exist_ok=True)
     (wt_root / "src" / "feat.py").write_text("def feat() -> int:\n    return 1\n", encoding="utf-8")
@@ -1097,7 +1117,8 @@ class AutoReviewTests(unittest.TestCase):
             _write_spec(root, "docs/specs/feat.md", status="APPROVED", touch=["+src/feat.py"])
             _run_git(root, "add", "-A")
             _run_git(root, "commit", "-m", "add spec")
-            self.assertTrue(auto_start(root, enabled_policy).passed)
+            with _patch_healthy_remote():
+                self.assertTrue(auto_start(root, enabled_policy).passed)
             not_wt = auto_review(root, enabled_policy)
             self.assertFalse(not_wt.passed)
             self.assertIn("active autonomous worktree", not_wt.message)
@@ -1417,11 +1438,12 @@ def _setup_auto_ship_repo(
         pr_comment=pr_comment,
         issue_on_stuck=issue_on_stuck,
     )
-    t0 = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
-    start_res = auto_start(root, policy, now=t0)
-    assert start_res.passed, start_res.message
-    next_res = auto_next(root, policy, now=t0)
-    assert next_res.passed, next_res.message
+    t0 = datetime.now(timezone.utc)
+    with _patch_healthy_remote():
+        start_res = auto_start(root, policy, now=t0)
+        assert start_res.passed, start_res.message
+        next_res = auto_next(root, policy, now=t0)
+        assert next_res.passed, next_res.message
     wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
     (wt_root / "src").mkdir(exist_ok=True)
     (wt_root / "src" / "feat.py").write_text("def feat() -> int:\n    return 42\n", encoding="utf-8")
@@ -1438,7 +1460,7 @@ def _fail_verify_runner(_argv: object, _cwd: Path) -> tuple[int, str]:
 
 class AutoShipTests(unittest.TestCase):
     def test_auto_ship_preconditions(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 _remote, root, wt_root, policy = _setup_auto_ship_repo(base)
@@ -1472,7 +1494,7 @@ class AutoShipTests(unittest.TestCase):
                 _make_writable_tree(base)
 
     def test_auto_ship_happy_path_trailers_pr_merge_comment_and_cleanup(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 remote, root, wt_root, policy = _setup_auto_ship_repo(
@@ -1583,7 +1605,7 @@ class AutoShipTests(unittest.TestCase):
                 _make_writable_tree(base)
 
     def test_auto_ship_ci_only_manual_merge_and_merge_warning_and_gh_failures(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 _remote, root, wt_root, policy = _setup_auto_ship_repo(
@@ -1650,7 +1672,7 @@ class AutoShipTests(unittest.TestCase):
                 _make_writable_tree(base)
 
         # gh pr merge failure warns with fix: while keeping PR done
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 _remote, root, wt_root, policy = _setup_auto_ship_repo(
@@ -1696,7 +1718,7 @@ class AutoShipTests(unittest.TestCase):
                 _make_writable_tree(base)
 
     def test_auto_ship_clean_rebase_reruns_verify_and_review_and_refreshes_trailer(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 fake_script = _write_fake_reviewer_script(base / "fake_reviewer.py")
@@ -1757,13 +1779,16 @@ class AutoShipTests(unittest.TestCase):
                 parent_sha = _run_git(remote, "rev-parse", f"refs/heads/{branch}^").strip()
                 self.assertEqual(parent_sha, new_main_sha)
                 commit_msg = _run_git(remote, "log", "-1", "--format=%B", f"refs/heads/{branch}")
-                self.assertIn("AI-Fingerprint:", commit_msg)
+                expected_range_fp = compute_range_fingerprint(
+                    remote, "refs/heads/main", f"refs/heads/{branch}"
+                ).fingerprint
+                self.assertIn(f"AI-Fingerprint: {expected_range_fp}", commit_msg)
                 self.assertNotIn(f"AI-Fingerprint: {fp_before}", commit_msg)
             finally:
                 _make_writable_tree(base)
 
     def test_auto_ship_rebase_conflict_and_post_rebase_verify_failure_park_stuck(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 remote, root, wt_root, policy = _setup_auto_ship_repo(
@@ -1830,7 +1855,7 @@ class AutoShipTests(unittest.TestCase):
                 _make_writable_tree(base)
 
         # Post-rebase verify failure parks stuck without pushing
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
             base = Path(tmp).resolve()
             try:
                 remote, root, wt_root, policy = _setup_auto_ship_repo(
@@ -1864,6 +1889,150 @@ class AutoShipTests(unittest.TestCase):
                 self.assertIn("fix:", res.message)
                 self.assertEqual(load_auto_state(root).tasks["docs/specs/feat.md"].status, "stuck")
                 self.assertEqual(_run_git(remote, "for-each-ref", f"refs/heads/{branch}").strip(), "")
+            finally:
+                _make_writable_tree(base)
+
+    def test_auto_ship_multi_commit_precommitted_matches_range_fingerprint_and_passes_pr_gate(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _patch_healthy_remote():
+            base = Path(tmp).resolve()
+            try:
+                remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="manual",
+                    pr_comment=False,
+                    issue_on_stuck=False,
+                    review_gates=["ci"],
+                    reviewers={},
+                    touch=["+src/feat.py", "+src/part2.py"],
+                )
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+                _run_git(wt_root, "add", "src/feat.py")
+                _run_git(wt_root, "commit", "-m", "wip part 1")
+                (wt_root / "src" / "part2.py").write_text("p2 = 2\n", encoding="utf-8")
+                _run_git(wt_root, "add", "src/part2.py")
+                _run_git(wt_root, "commit", "-m", "wip part 2")
+                _write_fresh_report(wt_root)
+
+                real_run = subprocess.run
+                real_which = shutil.which
+
+                def _fake_run(
+                    cmd: object, *args: object, **kwargs: object
+                ) -> subprocess.CompletedProcess[str]:
+                    if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "/usr/bin/gh":
+                        return subprocess.CompletedProcess(
+                            args=list(cmd),
+                            returncode=0,
+                            stdout="https://github.com/OWNER/REPO/pull/303\n",
+                            stderr="",
+                        )
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch("shutil.which", side_effect=lambda n: "/usr/bin/gh" if n == "gh" else real_which(n)),
+                    mock.patch("subprocess.run", side_effect=_fake_run),
+                ):
+                    res = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+                self.assertTrue(res.passed, res.message)
+
+                # Check out pushed branch and verify server-side verify_autonomous_pr passes!
+                _run_git(root, "fetch", "origin", branch)
+                _run_git(root, "checkout", f"origin/{branch}")
+                self.assertEqual(
+                    verify_autonomous_pr(root, policy, base="origin/main", head_ref=branch),
+                    (),
+                )
+            finally:
+                _make_writable_tree(base)
+
+    def test_remote_fail_closed_gates_in_start_next_and_ship(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            try:
+                remote, root, wt_root, policy = _setup_auto_ship_repo(
+                    base,
+                    merge="manual",
+                    pr_comment=False,
+                    issue_on_stuck=False,
+                    review_gates=["ci"],
+                    reviewers={},
+                )
+                branch = load_state(wt_root).worktree_branch
+                assert branch is not None
+                _write_fresh_report(wt_root)
+
+                # auto_ship refuses to push when base protection fails
+                with mock.patch(
+                    "ai_guard.core.ci_review.check_github_base_protection",
+                    return_value=(False, "base branch 'main' is unprotected", "Enable GitHub Ruleset on 'main'."),
+                ):
+                    ship_fail = auto_ship(wt_root, policy, verify_runner=_pass_verify_runner, cwd=root)
+                self.assertFalse(ship_fail.passed)
+                self.assertIn("unprotected", ship_fail.message)
+                self.assertIn("fix:", ship_fail.message)
+                self.assertEqual(_run_git(remote, "for-each-ref", f"refs/heads/{branch}").strip(), "")
+
+                # auto_next stops session when remote autonomy-paused issue is open or gh errors
+                save_auto_state(
+                    root,
+                    AutoState(active=True, run_id="r-pause", executor="anthropic/claude-sonnet-4"),
+                )
+                with mock.patch(
+                    "ai_guard.core.ci_review.check_remote_autonomy_pause",
+                    side_effect=RemoteProbeError("gh offline; fix: run gh auth login"),
+                ):
+                    next_err = auto_next(root, policy)
+                self.assertFalse(next_err.passed)
+                self.assertIn("gh offline", next_err.message)
+
+                with mock.patch(
+                    "ai_guard.core.ci_review.check_remote_autonomy_pause",
+                    return_value=(True, "https://github.com/OWNER/REPO/issues/404", "Paused"),
+                ):
+                    next_paused = auto_next(root, policy)
+                self.assertFalse(next_paused.passed)
+                self.assertIn("issues/404", next_paused.message)
+                self.assertIn("fix:", next_paused.message)
+                self.assertTrue(is_auto_stop_set(root))
+                st = load_auto_state(root)
+                self.assertFalse(st.active)
+                self.assertTrue(st.stopped)
+                self.assertIn("issues/404", st.stop_reason or "")
+                log_events = [
+                    json.loads(line)["event"]
+                    for line in auto_log_path(root, "r-pause").read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertIn("auto_stop", log_events)
+
+                # auto_start fails closed on unprotected base, RemoteProbeError, or open pause issue
+                clear_auto_stop(root)
+                save_auto_state(root, AutoState())
+                with mock.patch(
+                    "ai_guard.core.ci_review.check_github_base_protection",
+                    return_value=(False, "missing ruleset", "Configure ruleset."),
+                ):
+                    start_unprot = auto_start(root, policy)
+                self.assertFalse(start_unprot.passed)
+                self.assertIn("missing ruleset", start_unprot.message)
+                self.assertIn("fix:", start_unprot.message)
+
+                with (
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_github_base_protection",
+                        return_value=(True, "ok", None),
+                    ),
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_remote_autonomy_pause",
+                        return_value=(True, "https://github.com/OWNER/REPO/issues/404", "Paused"),
+                    ),
+                ):
+                    start_paused = auto_start(root, policy)
+                self.assertFalse(start_paused.passed)
+                self.assertIn("issues/404", start_paused.message)
+                self.assertIn("fix:", start_paused.message)
             finally:
                 _make_writable_tree(base)
 

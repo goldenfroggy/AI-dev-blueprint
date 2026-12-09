@@ -8,8 +8,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ai_guard.core.fingerprint import compute_tree_fingerprint
-from ai_guard.core.gitutil import ZERO_SHA, hash_object_stdin_paths
+from ai_guard.core.fingerprint import compute_range_fingerprint, compute_tree_fingerprint
+from ai_guard.core.gitutil import (
+    EMPTY_TREE_SHA,
+    ZERO_SHA,
+    hash_object_stdin_paths,
+    ls_tree_blobs,
+)
 
 
 def _run_git(root: Path, *args: str) -> str:
@@ -109,6 +114,68 @@ class FingerprintTests(unittest.TestCase):
                 fp = compute_tree_fingerprint(root)
             self.assertEqual(spy.call_count, 1)
             self.assertEqual(fp.paths, ("a.txt", "b.txt"))
+
+    def test_range_fingerprint_matches_tree_fingerprint_on_single_commit_and_supports_multi_commit(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_repo(root)
+            (root / ".gitignore").write_text(".verify/\n", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "keep.py").write_text("k = 1\n", encoding="utf-8")
+            (root / "src" / "drop.py").write_text("d = 1\n", encoding="utf-8")
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "base")
+            _run_git(root, "branch", "-M", "main")
+            base_sha = _run_git(root, "rev-parse", "HEAD").strip()
+
+            _run_git(root, "checkout", "-b", "ai/t1")
+            (root / "src" / "keep.py").write_text("k = 2\n", encoding="utf-8")
+            (root / "src" / "add.py").write_text("a = 1\n", encoding="utf-8")
+            (root / "src" / "drop.py").unlink()
+            (root / ".verify").mkdir()
+            (root / ".verify" / "REPORT.md").write_text("report\n", encoding="utf-8")
+
+            pre_commit = compute_tree_fingerprint(root)
+            _run_git(root, "add", "-A")
+            _run_git(root, "commit", "-m", "single commit")
+
+            with mock.patch(
+                "ai_guard.core.fingerprint.ls_tree_blobs",
+                wraps=ls_tree_blobs,
+            ) as spy_ls:
+                single_range = compute_range_fingerprint(root, "main", "HEAD")
+
+            self.assertEqual(spy_ls.call_count, 1)
+            self.assertEqual(single_range.head, base_sha)
+            self.assertEqual(single_range.fingerprint, pre_commit.fingerprint)
+            self.assertEqual(single_range.paths, pre_commit.paths)
+
+            # Advance main; merge-base remains base_sha.
+            _run_git(root, "checkout", "main")
+            (root / "OTHER.md").write_text("main moved\n", encoding="utf-8")
+            _run_git(root, "add", "OTHER.md")
+            _run_git(root, "commit", "-m", "main advance")
+
+            # Add second commit on ai/t1 -> range fingerprint covers cumulative diff from base_sha.
+            _run_git(root, "checkout", "ai/t1")
+            (root / "src" / "second.py").write_text("s = 2\n", encoding="utf-8")
+            _run_git(root, "add", "src/second.py")
+            _run_git(root, "commit", "-m", "second commit")
+
+            multi_range = compute_range_fingerprint(root, "main", "HEAD")
+            self.assertEqual(multi_range.head, base_sha)
+            self.assertNotEqual(multi_range.fingerprint, single_range.fingerprint)
+            self.assertEqual(
+                multi_range.paths,
+                ("src/add.py", "src/drop.py", "src/keep.py", "src/second.py"),
+            )
+
+            # Empty-tree base works cleanly.
+            empty_range = compute_range_fingerprint(root, EMPTY_TREE_SHA, "HEAD")
+            self.assertEqual(empty_range.head, EMPTY_TREE_SHA)
+            self.assertIn("src/second.py", empty_range.paths)
 
 
 if __name__ == "__main__":

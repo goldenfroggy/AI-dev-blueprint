@@ -1837,9 +1837,19 @@ class AutoCliTests(unittest.TestCase):
                     text=True,
                 )
 
-                code, _stdout, stderr = _run_in_dir(root, ["auto", "start"])
-                self.assertEqual(code, cli.EXIT_CONFIG)
-                self.assertIn("BACKLOG.md", stderr)
+                with (
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_github_base_protection",
+                        return_value=(True, "ok", None),
+                    ),
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_remote_autonomy_pause",
+                        return_value=(False, None, None),
+                    ),
+                ):
+                    code, _stdout, stderr = _run_in_dir(root, ["auto", "start"])
+                    self.assertEqual(code, cli.EXIT_CONFIG)
+                    self.assertIn("BACKLOG.md", stderr)
 
                 # Add valid backlog and commit, then run auto start + auto next
                 (root / "docs" / "BACKLOG.md").write_text(
@@ -1860,16 +1870,26 @@ class AutoCliTests(unittest.TestCase):
                     text=True,
                 )
 
-                code, stdout, stderr = _run_in_dir(
-                    root, ["auto", "start", "--executor", "anthropic/claude-sonnet-4"]
-                )
-                self.assertEqual(code, cli.EXIT_OK, stderr)
-                self.assertIn("Started autonomous session", stdout)
+                with (
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_github_base_protection",
+                        return_value=(True, "ok", None),
+                    ),
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_remote_autonomy_pause",
+                        return_value=(False, None, None),
+                    ),
+                ):
+                    code, stdout, stderr = _run_in_dir(
+                        root, ["auto", "start", "--executor", "anthropic/claude-sonnet-4"]
+                    )
+                    self.assertEqual(code, cli.EXIT_OK, stderr)
+                    self.assertIn("Started autonomous session", stdout)
 
-                code, stdout, stderr = _run_in_dir(root, ["auto", "next"])
-                self.assertEqual(code, cli.EXIT_OK, stderr)
-                self.assertIn("Started autonomous task", stdout)
-                self.assertIn("worktree:", stdout)
+                    code, stdout, stderr = _run_in_dir(root, ["auto", "next"])
+                    self.assertEqual(code, cli.EXIT_OK, stderr)
+                    self.assertIn("Started autonomous task", stdout)
+                    self.assertIn("worktree:", stdout)
 
                 from ai_guard.core.fingerprint import compute_tree_fingerprint
                 from ai_guard.core.review import review_path
@@ -2073,10 +2093,20 @@ class AutoCliTests(unittest.TestCase):
                 subprocess.run(["git", "commit", "-m", "backlog"], cwd=root, check=True, capture_output=True)
                 subprocess.run(["git", "push", "-u", "origin", "main"], cwd=root, check=True, capture_output=True)
 
-                code, _out, err = _run_in_dir(root, ["auto", "start"])
-                self.assertEqual(code, cli.EXIT_OK, err)
-                code, _out, err = _run_in_dir(root, ["auto", "next"])
-                self.assertEqual(code, cli.EXIT_OK, err)
+                with (
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_github_base_protection",
+                        return_value=(True, "ok", None),
+                    ),
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_remote_autonomy_pause",
+                        return_value=(False, None, None),
+                    ),
+                ):
+                    code, _out, err = _run_in_dir(root, ["auto", "start"])
+                    self.assertEqual(code, cli.EXIT_OK, err)
+                    code, _out, err = _run_in_dir(root, ["auto", "next"])
+                    self.assertEqual(code, cli.EXIT_OK, err)
 
                 wt_root = Path(load_auto_state(root).active_worktree or "").resolve()
                 branch = load_state(wt_root).worktree_branch
@@ -2118,6 +2148,10 @@ class AutoCliTests(unittest.TestCase):
                 with (
                     mock.patch("shutil.which", side_effect=_gh_which),
                     mock.patch("subprocess.run", side_effect=_fake_gh_run),
+                    mock.patch(
+                        "ai_guard.core.ci_review.check_github_base_protection",
+                        return_value=(True, "ok", None),
+                    ),
                 ):
                     code, out, _err = _run_in_dir(wt_root, ["auto", "ship"])
 
@@ -2143,6 +2177,137 @@ class AutoCliTests(unittest.TestCase):
                             os.chmod(Path(dirpath) / name, 0o644)
                         except OSError:
                             pass
+
+    def test_auto_ci_review_cli_compat_passthrough_and_verdicts(self) -> None:
+        from ai_guard.core.fingerprint import compute_range_fingerprint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _init_hook_repo(
+                Path(tmp),
+                blueprint_overrides={"engine": ">=99.0,<100.0"},
+            )
+            code, _out, err = _run_in_dir(
+                root,
+                ["auto", "ci-review", "--base", "main", "--head-ref", "ai/t1"],
+            )
+            self.assertEqual(code, cli.EXIT_CONFIG)
+            self.assertIn("engine", err)
+
+            _write_blueprint(
+                root,
+                {
+                    "engine": ">=0.1.6,<0.2",
+                    "stacks": [],
+                    "harnesses": [],
+                    "autonomy": {
+                        "enabled": True,
+                        "base": "main",
+                        "branch_prefix": "ai/",
+                        "review_gates": ["ci"],
+                        "executor": "anthropic/claude-sonnet-4",
+                        "ci_review": {
+                            "reviewers": {
+                                "openai/gpt-5": {
+                                    "provider": "openai_compat",
+                                    "model": "gpt-5",
+                                }
+                            }
+                        },
+                    },
+                },
+            )
+            (root / "docs" / "specs").mkdir(parents=True)
+            (root / "docs" / "specs" / "feat.md").write_text(
+                "---\nstatus: APPROVED\ntier: 2\ntouch:\n  - +src/feat.py\n---\n# Feat\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "spec"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "branch", "-M", "main"], cwd=root, check=True, capture_output=True)
+
+            # Human PR pass-through -> exit 0
+            code, out, err = _run_in_dir(
+                root,
+                ["auto", "ci-review", "--base", "main", "--head-ref", "feat/human"],
+            )
+            self.assertEqual(code, cli.EXIT_OK, err)
+            self.assertIn("skipped", out)
+
+            # Autonomous PR -> mocked HTTP verdict pass (exit 0) and fail (exit 1)
+            subprocess.run(["git", "checkout", "-b", "ai/t1"], cwd=root, check=True, capture_output=True)
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "feat.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "wip"], cwd=root, check=True, capture_output=True)
+            fp = compute_range_fingerprint(root, "main", "HEAD").fingerprint
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "--amend",
+                    "-m",
+                    (
+                        "auto(t1): Feat\n\n"
+                        "AI-Task: t1\n"
+                        "AI-Spec: docs/specs/feat.md\n"
+                        "AI-Executor: anthropic/claude-sonnet-4\n"
+                        "AI-Reviewer: ci-pending\n"
+                        f"AI-Fingerprint: {fp}"
+                    ),
+                ],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+
+            class _FakeResp:
+                def __init__(self, verdict: str) -> None:
+                    self._raw = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": (
+                                            f"---\nverdict: {verdict}\nreviewer: openai/gpt-5\ndiff_sha256: {fp}\n---\n"
+                                            "## Findings\nCLI review.\n"
+                                        )
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8")
+
+                def read(self) -> bytes:
+                    return self._raw
+
+                def __enter__(self) -> _FakeResp:
+                    return self
+
+                def __exit__(self, *_exc: object) -> None:
+                    return None
+
+            with (
+                mock.patch.dict(os.environ, {"AI_REVIEW_API_KEY": "tok"}, clear=False),
+                mock.patch("urllib.request.urlopen", return_value=_FakeResp("pass")),
+            ):
+                code, out, err = _run_in_dir(
+                    root,
+                    ["auto", "ci-review", "--base", "main", "--head-ref", "ai/t1"],
+                )
+            self.assertEqual(code, cli.EXIT_OK, err)
+            self.assertIn("CI review passed", out)
+
+            with (
+                mock.patch.dict(os.environ, {"AI_REVIEW_API_KEY": "tok"}, clear=False),
+                mock.patch("urllib.request.urlopen", return_value=_FakeResp("fail")),
+            ):
+                code, out, err = _run_in_dir(
+                    root,
+                    ["auto", "ci-review", "--base", "main", "--head-ref", "ai/t1"],
+                )
+            self.assertEqual(code, cli.EXIT_FAIL)
+            self.assertIn("verdict: fail", err)
+            self.assertIn("fix:", err)
 
 
 if __name__ == "__main__":

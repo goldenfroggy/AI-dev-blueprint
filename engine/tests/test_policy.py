@@ -14,6 +14,11 @@ from ai_guard.core.policy import (
     DEFAULT_AUTONOMY_BRANCH_PREFIX,
     DEFAULT_AUTONOMY_MERGE,
     DEFAULT_AUTONOMY_REVIEW_GATES,
+    DEFAULT_CI_REVIEW_API_KEY_ENV,
+    DEFAULT_CI_REVIEW_MAX_DIFF_BYTES,
+    DEFAULT_CI_REVIEW_MAX_OUTPUT_TOKENS,
+    DEFAULT_CI_REVIEW_MAX_REVIEWS_PER_PR,
+    DEFAULT_CI_REVIEW_TIMEOUT_SECONDS,
     DEFAULT_COVERAGE_MIN_PERCENT,
     DEFAULT_COVERAGE_SOURCE,
     DEFAULT_MEDIA_PATHS,
@@ -25,8 +30,10 @@ from ai_guard.core.policy import (
     SUPPORTED_SCHEMAS,
     AllowRule,
     AutonomyBudgetsConfig,
+    AutonomyCiReviewConfig,
     AutonomyConfig,
     AutonomyNotificationsConfig,
+    CiReviewerSpec,
     CleanCodeConfig,
     CoverageGateConfig,
     MediaConfig,
@@ -523,9 +530,29 @@ class ParsePolicyTests(unittest.TestCase):
         self.assertEqual(default_policy.autonomy.reviewers, ())
         self.assertEqual(default_policy.autonomy.budgets, AutonomyBudgetsConfig())
         self.assertEqual(default_policy.autonomy.notifications, AutonomyNotificationsConfig())
+        self.assertEqual(default_policy.autonomy.ci_review, AutonomyCiReviewConfig())
+        self.assertEqual(
+            default_policy.autonomy.ci_review.max_diff_bytes,
+            DEFAULT_CI_REVIEW_MAX_DIFF_BYTES,
+        )
+        self.assertEqual(
+            default_policy.autonomy.ci_review.max_output_tokens,
+            DEFAULT_CI_REVIEW_MAX_OUTPUT_TOKENS,
+        )
+        self.assertEqual(
+            default_policy.autonomy.ci_review.timeout_seconds,
+            DEFAULT_CI_REVIEW_TIMEOUT_SECONDS,
+        )
+        self.assertEqual(
+            default_policy.autonomy.ci_review.max_reviews_per_pr,
+            DEFAULT_CI_REVIEW_MAX_REVIEWS_PER_PR,
+        )
 
         empty_auto = parse_policy({**_minimal_payload(), "autonomy": {}})
         self.assertEqual(empty_auto.autonomy, AutonomyConfig())
+
+        empty_ci_rev = parse_policy({**_minimal_payload(), "autonomy": {"ci_review": {}}})
+        self.assertEqual(empty_ci_rev.autonomy.ci_review, AutonomyCiReviewConfig())
 
         full_raw = {
             **_minimal_payload(),
@@ -553,6 +580,29 @@ class ParsePolicyTests(unittest.TestCase):
                 "notifications": {
                     "pr_comment": False,
                     "issue_on_stuck": True,
+                },
+                "ci_review": {
+                    "reviewers": {
+                        "anthropic/claude-sonnet-4-5": {
+                            "provider": "anthropic",
+                            "model": "claude-sonnet-4-5",
+                            "base_url": None,
+                        },
+                        "openai/gpt-5": {
+                            "provider": "openai_compat",
+                            "model": "gpt-5",
+                            "base_url": "https://proxy.example.com/v1/chat/completions",
+                            "api_key_env": "OPENAI_API_KEY",
+                        },
+                        "google/gemini-2.5-pro": {
+                            "provider": "google",
+                            "model": "gemini-2.5-pro",
+                        },
+                    },
+                    "max_diff_bytes": 50000,
+                    "max_output_tokens": 1024,
+                    "timeout_seconds": 60,
+                    "max_reviews_per_pr": 3,
                 },
             },
         }
@@ -583,6 +633,35 @@ class ParsePolicyTests(unittest.TestCase):
                 notifications=AutonomyNotificationsConfig(
                     pr_comment=False,
                     issue_on_stuck=True,
+                ),
+                ci_review=AutonomyCiReviewConfig(
+                    reviewers=(
+                        CiReviewerSpec(
+                            id="anthropic/claude-sonnet-4-5",
+                            provider="anthropic",
+                            model="claude-sonnet-4-5",
+                            base_url=None,
+                            api_key_env=DEFAULT_CI_REVIEW_API_KEY_ENV,
+                        ),
+                        CiReviewerSpec(
+                            id="openai/gpt-5",
+                            provider="openai_compat",
+                            model="gpt-5",
+                            base_url="https://proxy.example.com/v1/chat/completions",
+                            api_key_env="OPENAI_API_KEY",
+                        ),
+                        CiReviewerSpec(
+                            id="google/gemini-2.5-pro",
+                            provider="google",
+                            model="gemini-2.5-pro",
+                            base_url=None,
+                            api_key_env=DEFAULT_CI_REVIEW_API_KEY_ENV,
+                        ),
+                    ),
+                    max_diff_bytes=50000,
+                    max_output_tokens=1024,
+                    timeout_seconds=60,
+                    max_reviews_per_pr=3,
                 ),
             ),
         )
@@ -641,6 +720,132 @@ class ParsePolicyTests(unittest.TestCase):
             ({"notifications": {"extra": True}}, "extra"),
             ({"notifications": {"pr_comment": "yes"}}, "autonomy.notifications.pr_comment"),
             ({"notifications": {"issue_on_stuck": 0}}, "autonomy.notifications.issue_on_stuck"),
+            ({"ci_review": []}, "autonomy.ci_review"),
+            ({"ci_review": {"extra": 1}}, "extra"),
+            ({"ci_review": {"reviewers": []}}, "autonomy.ci_review.reviewers"),
+            (
+                {"ci_review": {"reviewers": {"bad": {"provider": "anthropic", "model": "x"}}}},
+                "autonomy.ci_review.reviewers['bad']",
+            ),
+            (
+                {"ci_review": {"reviewers": {"openai/gpt-5": []}}},
+                "autonomy.ci_review.reviewers.openai/gpt-5",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {
+                                "provider": "openai_compat",
+                                "model": "gpt-5",
+                                "extra": 1,
+                            }
+                        }
+                    }
+                },
+                "extra",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {"openai/gpt-5": {"provider": "unknown", "model": "gpt-5"}}
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.provider",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {"openai/gpt-5": {"provider": "openai_compat", "model": ""}}
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.model",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {"provider": "openai_compat", "model": "gpt 5"}
+                        }
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.model",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {
+                                "provider": "openai_compat",
+                                "model": "gpt-5",
+                                "base_url": "http://api.openai.com",
+                            }
+                        }
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.base_url",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {
+                                "provider": "openai_compat",
+                                "model": "gpt-5",
+                                "base_url": "https://",
+                            }
+                        }
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.base_url",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {
+                                "provider": "openai_compat",
+                                "model": "gpt-5",
+                                "base_url": "https://api.example.com /v1",
+                            }
+                        }
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.base_url",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {
+                                "provider": "openai_compat",
+                                "model": "gpt-5",
+                                "api_key_env": "bad_env",
+                            }
+                        }
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.api_key_env",
+            ),
+            (
+                {
+                    "ci_review": {
+                        "reviewers": {
+                            "openai/gpt-5": {
+                                "provider": "openai_compat",
+                                "model": "gpt-5",
+                                "api_key_env": None,
+                            }
+                        }
+                    }
+                },
+                "autonomy.ci_review.reviewers.openai/gpt-5.api_key_env",
+            ),
+            ({"ci_review": {"max_diff_bytes": True}}, "autonomy.ci_review.max_diff_bytes"),
+            ({"ci_review": {"max_diff_bytes": 0}}, "autonomy.ci_review.max_diff_bytes"),
+            ({"ci_review": {"max_output_tokens": -1}}, "autonomy.ci_review.max_output_tokens"),
+            ({"ci_review": {"timeout_seconds": 1.5}}, "autonomy.ci_review.timeout_seconds"),
+            ({"ci_review": {"max_reviews_per_pr": 0}}, "autonomy.ci_review.max_reviews_per_pr"),
         ]
         for bad_auto, expected_field in bad_cases:
             with self.subTest(autonomy=bad_auto):

@@ -125,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ci = subparsers.add_parser("ci")
     ci.add_argument("--base", required=True, metavar="REF")
+    ci.add_argument("--head-ref", metavar="BRANCH")
 
     task = subparsers.add_parser("task")
     task_sub = task.add_subparsers(dest="task_command", required=True)
@@ -161,6 +162,11 @@ def build_parser() -> argparse.ArgumentParser:
     auto_stop_parser.add_argument("--reason", metavar="TEXT")
     auto_resume_parser = auto_sub.add_parser("resume")
     auto_resume_parser.add_argument("--spec", metavar="PATH")
+    auto_ci_review_parser = auto_sub.add_parser("ci-review")
+    auto_ci_review_parser.add_argument("--base", required=True, metavar="REF")
+    auto_ci_review_parser.add_argument("--head-ref", required=True, metavar="BRANCH")
+    auto_ci_review_parser.add_argument("--pr", metavar="NUMBER")
+    auto_ci_review_parser.add_argument("--comment", action="store_true")
 
     return parser
 
@@ -527,7 +533,13 @@ def _dispatch(
             from ai_guard.core.ci import format_ci_result, run_ci
 
             assert repo_root is not None and policy is not None
-            ci_res = run_ci(repo_root, policy, base=args.base)
+            raw_head = (
+                args.head_ref
+                if args.head_ref is not None
+                else os.environ.get("GITHUB_HEAD_REF", "")
+            )
+            head_ref = raw_head.strip() or None
+            ci_res = run_ci(repo_root, policy, base=args.base, head_ref=head_ref)
             print(format_ci_result(ci_res))
             return EXIT_OK if ci_res.passed else EXIT_FAIL
 
@@ -632,6 +644,24 @@ def _dispatch(
             return EXIT_FAIL
 
         if args.command == "auto":
+            if args.auto_command == "ci-review":
+                from ai_guard.core.ci_review import auto_ci_review
+
+                assert repo_root is not None and policy is not None
+                ci_rev_res = auto_ci_review(
+                    repo_root,
+                    policy,
+                    base=args.base,
+                    head_ref=args.head_ref,
+                    pr_number=args.pr,
+                    comment=args.comment,
+                )
+                for warning in ci_rev_res.warnings:
+                    print(warning, file=sys.stderr)
+                stream = sys.stdout if ci_rev_res.passed else sys.stderr
+                print(ci_rev_res.message, file=stream)
+                return EXIT_OK if ci_rev_res.passed else EXIT_FAIL
+
             from ai_guard.core.autonomy import (
                 auto_next,
                 auto_resume,

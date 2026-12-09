@@ -112,6 +112,7 @@ def _healthy_probes(
     proc_version_text: str = "Linux version 6.8.0-generic",
     proc_mounts_text: str = "/dev/sda1 / ext4 rw 0 0\n",
     run_command: Callable[[Sequence[str], Path], tuple[int, str]] | None = None,
+    gh_runner: Callable[[Sequence[str], Path], tuple[int, str, str]] | None = None,
 ) -> DoctorProbes:
     proc_ver = tmp_dir / "_proc_version"
     proc_mounts = tmp_dir / "_proc_mounts"
@@ -127,6 +128,7 @@ def _healthy_probes(
         euid=euid,
         env_repo_path=env_repo_path,
         run_command=run_command,
+        gh_runner=gh_runner,
     )
 
 
@@ -1091,6 +1093,153 @@ class DoctorTests(unittest.TestCase):
                 self.assertTrue(res_multi.passed, report)
                 for expected in ("node", "npm", "node-modules", "dotnet", "dotnet-sdk", "dotnet-restore"):
                     self.assertEqual(self._by_name(res_multi, expected)[0].status, "ok", expected)
+            finally:
+                _make_tree_writable(base)
+
+    def test_autonomy_remote_doctor_checks(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            try:
+                _init_repo(root)
+                subprocess.run(
+                    ["git", "remote", "add", "origin", "https://github.com/OWNER/REPO.git"],
+                    cwd=root,
+                    check=True,
+                    capture_output=True,
+                )
+                (root / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+
+                # Autonomy disabled -> 0 autonomy-* checks
+                _write_blueprint(
+                    root,
+                    {
+                        "engine": ">=0.1.6,<0.2",
+                        "harnesses": ["generic"],
+                        "autonomy": {"enabled": False},
+                    },
+                )
+                lock_repo(root, load_policy(root))
+                res_off = run_doctor(
+                    root,
+                    engine_version="0.1.6.dev0",
+                    probes=_healthy_probes(base),
+                )
+                self.assertTrue(res_off.passed)
+                self.assertFalse(any(c.name.startswith("autonomy-") for c in res_off.checks))
+
+                # Autonomy enabled -> --ci skips remote checks
+                unlock_repo(root, load_policy(root))
+                _write_blueprint(
+                    root,
+                    {
+                        "engine": ">=0.1.6,<0.2",
+                        "harnesses": ["generic"],
+                        "autonomy": {
+                            "enabled": True,
+                            "merge": "manual",
+                            "executor": "anthropic/claude-sonnet-4",
+                            "review_gates": ["local", "ci"],
+                            "reviewers": {"openai/gpt-5": ["codex", "exec"]},
+                            "ci_review": {
+                                "reviewers": {
+                                    "openai/gpt-5": {
+                                        "provider": "openai_compat",
+                                        "model": "gpt-5",
+                                    }
+                                }
+                            },
+                        },
+                    },
+                )
+                lock_repo(root, load_policy(root))
+                res_ci = run_doctor(
+                    root,
+                    ci=True,
+                    engine_version="0.1.6.dev0",
+                    probes=_healthy_probes(base),
+                )
+                self.assertTrue(res_ci.passed)
+                self.assertFalse(any(c.name.startswith("autonomy-") for c in res_ci.checks))
+
+                # Healthy remote checks -> all 4 autonomy-* checks ok
+                healthy_rules = json.dumps(
+                    [
+                        {"type": "pull_request"},
+                        {"type": "non_fast_forward"},
+                        {
+                            "type": "required_status_checks",
+                            "parameters": {
+                                "required_status_checks": [
+                                    {"context": "ai-guard"},
+                                    {"context": "ai-guard/review"},
+                                ]
+                            },
+                        },
+                    ]
+                )
+
+                def _ok_gh(args: Sequence[str], _cwd: Path) -> tuple[int, str, str]:
+                    if args[:2] == ["auth", "status"]:
+                        return 0, "logged in", ""
+                    if args[:1] == ["api"] and "rules/branches" in args[1]:
+                        return 0, healthy_rules, ""
+                    if args[:2] == ["issue", "list"]:
+                        return 0, "[]", ""
+                    return 1, "", "unexpected"
+
+                probes_ok = _healthy_probes(
+                    base,
+                    which_map={"gh": "/usr/bin/gh", "codex": "/usr/bin/codex"},
+                    gh_runner=_ok_gh,
+                )
+                res_ok = run_doctor(root, engine_version="0.1.6.dev0", probes=probes_ok)
+                report_ok = self._assert_actionable(res_ok)
+                self.assertTrue(res_ok.passed, report_ok)
+                for name in (
+                    "autonomy-reviewer",
+                    "autonomy-gh-auth",
+                    "autonomy-base-protection",
+                    "autonomy-remote-pause",
+                ):
+                    self.assertEqual(self._by_name(res_ok, name)[0].status, "ok", name)
+
+                # Failures even with merge: "manual": missing reviewer CLI, unauth gh, unprotected base, open pause
+                def _bad_gh(args: Sequence[str], _cwd: Path) -> tuple[int, str, str]:
+                    if args[:2] == ["auth", "status"]:
+                        return 1, "", "not logged in"
+                    if args[:2] == ["issue", "list"]:
+                        return (
+                            0,
+                            json.dumps(
+                                [
+                                    {
+                                        "number": 5,
+                                        "url": "https://github.com/OWNER/REPO/issues/5",
+                                        "title": "Paused",
+                                    }
+                                ]
+                            ),
+                            "",
+                        )
+                    return 1, "", "HTTP 404"
+
+                probes_bad = replace(
+                    _healthy_probes(base, which_map={"gh": "/usr/bin/gh"}, gh_runner=_bad_gh),
+                )
+                res_bad = run_doctor(root, engine_version="0.1.6.dev0", probes=probes_bad)
+                report_bad = self._assert_actionable(res_bad)
+                self.assertFalse(res_bad.passed, report_bad)
+                for name in (
+                    "autonomy-reviewer",
+                    "autonomy-gh-auth",
+                    "autonomy-base-protection",
+                    "autonomy-remote-pause",
+                ):
+                    self.assertEqual(self._by_name(res_bad, name)[0].status, "fail", name)
             finally:
                 _make_tree_writable(base)
 
