@@ -260,6 +260,8 @@ Limitations:
 - Cursor `afterFileEdit` cannot return feedback (findings surface at `stop` and `ai-guard verify`); user-level Auto-Run / Allowlist settings remain L3.
 - OpenCode `tool.execute.before` has no interactive confirmation API, so `ask` renders as `{"action": "deny"}` instructing the human to run the command directly in their terminal; user `opencode.json` `permission` rules remain user-managed (never modified by `adapters sync`).
 - On Windows hosts where PowerShell `ExecutionPolicy` blocks `npm.ps1`, `verify.py` resolves `cmd[0]` via `shutil.which` without `shell=True` (executing `npm.cmd`) and `copier.yml` keeps `npm install` as a string `_task` (`shell=True` via `cmd.exe`, also resolving `npm.cmd`).
+- GitHub Actions `actions/checkout@v4` on `pull_request` events checks out the 2-parent synthetic merge commit `refs/pull/<n>/merge`; `verify_autonomous_pr` and `auto_ci_review` automatically resolve `HEAD^2` as the PR head commit when `GITHUB_REF` matches `^refs/pull/\d+/merge$`.
+- `ai-red-main.yml` using the default `GITHUB_TOKEN` requires enabling **Allow GitHub Actions to create and approve pull requests** (`can_approve_pull_request_reviews=true`) in repository Settings -> Actions -> General, and `GITHUB_TOKEN`-created revert PRs do not trigger `pull_request` workflows under strict rulesets until a human closes and reopens the revert PR.
 
 Resolved in S4.0:
 

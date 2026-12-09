@@ -255,6 +255,9 @@ Fail-closed runtime gates (`core/autonomy.py`):
 - **Human commit breaks `base` CI (`ai-red-main.yml`):** commit has no `AI-Task:` trailer and no merged `branch_prefix` PR -> workflow exits `0` without reverting or opening `autonomy-paused`.
 - **Revert conflict or repeated `ai-red-main.yml` triggers:** revert conflict still opens/updates the `autonomy-paused` issue with manual revert instructions; duplicate triggers update the existing open `autonomy-paused` issue instead of creating duplicate revert PRs or issues.
 - **GitHub Free private repo (Rulesets API unavailable/403/404) or offline `gh`:** `check_github_base_protection` fails closed on `doctor`, `auto start`, and `auto ship` with an explicit `fix:` explaining how to enable rulesets/protection or authenticate `gh`.
+- **`actions/checkout@v4` synthetic merge refs (`refs/pull/<n>/merge`) and HTTP `User-Agent`:** GitHub Actions `pull_request` checkouts place `HEAD` on a 2-parent merge commit; `verify_autonomous_pr` and `auto_ci_review` resolve `HEAD^2` via `_resolve_pr_head_commit` when `GITHUB_REF` matches `^refs/pull/\d+/merge$`, and HTTP reviewer calls send `User-Agent: ai-guard-ci-review/1.0`.
+- **Windows-safe conditional workflow filenames:** `ai-review.yml.jinja` and `ai-red-main.yml.jinja` use `{% if enable_autonomy is defined and enable_autonomy %}` in their filenames because NTFS forbids `|`.
+- **`ai-red-main.yml` `GITHUB_TOKEN` permissions and revert PR triggers:** Opening revert PRs with the default `GITHUB_TOKEN` requires repository setting `can_approve_pull_request_reviews=true` (Settings -> Actions -> General), and `GITHUB_TOKEN`-created revert PRs do not trigger `pull_request` workflows under strict rulesets until a human closes and reopens the revert PR.
 
 ## 4. File Touch Map
 
