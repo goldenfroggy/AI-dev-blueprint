@@ -54,6 +54,8 @@ REQUIRED_AI_TRAILERS: tuple[str, ...] = (
 )
 _REQUIRED_TRAILER_SET = frozenset(REQUIRED_AI_TRAILERS)
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_GITHUB_PR_MERGE_REF_RE = re.compile(r"^refs/pull/\d+/merge$")
+_CI_REVIEW_USER_AGENT = "ai-guard-ci-review/1.0"
 
 _PROVIDER_DEFAULT_URLS: dict[str, str] = {
     "openai_compat": "https://api.openai.com/v1/chat/completions",
@@ -115,12 +117,29 @@ def parse_commit_trailers(message: str) -> dict[str, str]:
     return trailers
 
 
+def _resolve_pr_head_commit(
+    repo_root: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the PR head commit when GitHub Actions checks out `refs/pull/<n>/merge`."""
+    active_env = os.environ if env is None else env
+    github_ref = active_env.get("GITHUB_REF", "").strip()
+    if _GITHUB_PR_MERGE_REF_RE.match(github_ref) is None:
+        return "HEAD"
+    parts = run_git(["rev-list", "--parents", "-n", "1", "HEAD"], cwd=repo_root).stdout.strip().split()
+    if len(parts) == 3:
+        return parts[2]
+    return "HEAD"
+
+
 def verify_autonomous_pr(
     repo_root: Path,
     policy: Policy,
     *,
     base: str,
     head_ref: str | None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[Finding, ...]:
     """Verify trailers, vendor separation, fingerprint, spec immutability, scope, and protected files."""
     if not policy.autonomy.enabled:
@@ -129,14 +148,15 @@ def verify_autonomous_pr(
     if not cleaned_head or not cleaned_head.startswith(policy.autonomy.branch_prefix):
         return ()
 
+    pr_head = _resolve_pr_head_commit(repo_root, env=env)
     anchor = (
         EMPTY_TREE_SHA
         if base == EMPTY_TREE_SHA
-        else get_merge_base(repo_root, base, "HEAD")
+        else get_merge_base(repo_root, base, pr_head)
     )
     findings: list[Finding] = []
 
-    commit_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=repo_root).stdout
+    commit_msg = run_git(["log", "-1", "--format=%B", pr_head], cwd=repo_root).stdout
     trailers = parse_commit_trailers(commit_msg)
     missing_or_blank = [
         key for key in REQUIRED_AI_TRAILERS if not trailers.get(key, "").strip()
@@ -209,7 +229,7 @@ def verify_autonomous_pr(
                 )
 
     ai_fp = trailers.get("AI-Fingerprint", "").strip()
-    expected_fp = compute_range_fingerprint(repo_root, base, "HEAD").fingerprint
+    expected_fp = compute_range_fingerprint(repo_root, base, pr_head).fingerprint
     if ai_fp and ai_fp != expected_fp:
         findings.append(
             Finding(
@@ -224,7 +244,7 @@ def verify_autonomous_pr(
             )
         )
 
-    changed_entries = diff_name_status(repo_root, anchor, "HEAD")
+    changed_entries = diff_name_status(repo_root, anchor, pr_head)
     ai_spec = trailers.get("AI-Spec", "").strip()
     spec_data = None
     spec_norm = normalize_path(ai_spec) if ai_spec else ""
@@ -656,9 +676,10 @@ def _build_ci_review_prompt(
     trailers: Mapping[str, str],
     fingerprint: str,
     max_diff_bytes: int,
+    head_commit: str = "HEAD",
 ) -> tuple[str | None, str | None]:
     diff_text = run_git(
-        ["diff", "--no-color", "--no-ext-diff", "--no-renames", anchor, "HEAD"],
+        ["diff", "--no-color", "--no-ext-diff", "--no-renames", anchor, head_commit],
         cwd=repo_root,
     ).stdout.rstrip("\n")
     diff_bytes = len(diff_text.encode("utf-8"))
@@ -671,7 +692,7 @@ def _build_ci_review_prompt(
         )
 
     diff_stat = run_git(
-        ["diff", "--stat", "--no-color", "--no-renames", anchor, "HEAD"],
+        ["diff", "--stat", "--no-color", "--no-renames", anchor, head_commit],
         cwd=repo_root,
     ).stdout.strip()
 
@@ -801,6 +822,7 @@ def _build_provider_request(
         url = spec.base_url or _PROVIDER_DEFAULT_URLS["openai_compat"]
         headers = {
             "Content-Type": "application/json",
+            "User-Agent": _CI_REVIEW_USER_AGENT,
             "Authorization": f"Bearer {api_key}",
         }
         payload: dict[str, Any] = {
@@ -816,6 +838,7 @@ def _build_provider_request(
         url = spec.base_url or _PROVIDER_DEFAULT_URLS["anthropic"]
         headers = {
             "Content-Type": "application/json",
+            "User-Agent": _CI_REVIEW_USER_AGENT,
             "x-api-key": api_key,
             "anthropic-version": _ANTHROPIC_VERSION,
         }
@@ -832,6 +855,7 @@ def _build_provider_request(
         )
         headers = {
             "Content-Type": "application/json",
+            "User-Agent": _CI_REVIEW_USER_AGENT,
             "x-goog-api-key": api_key,
         }
         payload = {
@@ -1119,6 +1143,7 @@ def auto_ci_review(
         policy,
         base=base,
         head_ref=cleaned_head,
+        env=active_env,
     )
     if has_blocking_findings(pre_findings):
         return CiReviewResult(
@@ -1143,14 +1168,15 @@ def auto_ci_review(
         if rate_err is not None:
             return CiReviewResult(passed=False, message=rate_err)
 
+    pr_head = _resolve_pr_head_commit(repo_root, env=active_env)
     anchor = (
         EMPTY_TREE_SHA
         if base == EMPTY_TREE_SHA
-        else get_merge_base(repo_root, base, "HEAD")
+        else get_merge_base(repo_root, base, pr_head)
     )
-    commit_msg = run_git(["log", "-1", "--format=%B", "HEAD"], cwd=repo_root).stdout
+    commit_msg = run_git(["log", "-1", "--format=%B", pr_head], cwd=repo_root).stdout
     trailers = parse_commit_trailers(commit_msg)
-    range_fp = compute_range_fingerprint(repo_root, base, "HEAD")
+    range_fp = compute_range_fingerprint(repo_root, base, pr_head)
 
     prompt_text, prompt_err = _build_ci_review_prompt(
         repo_root,
@@ -1159,6 +1185,7 @@ def auto_ci_review(
         trailers=trailers,
         fingerprint=range_fp.fingerprint,
         max_diff_bytes=policy.autonomy.ci_review.max_diff_bytes,
+        head_commit=pr_head,
     )
     if prompt_err is not None or prompt_text is None:
         return CiReviewResult(

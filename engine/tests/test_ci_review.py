@@ -16,6 +16,7 @@ from pathlib import Path
 from ai_guard.core.ci_review import (
     CI_REVIEW_COMMENT_MARKER,
     RemoteProbeError,
+    _build_provider_request,
     auto_ci_review,
     check_github_base_protection,
     check_remote_autonomy_pause,
@@ -266,6 +267,34 @@ class VerifyAutonomousPrTests(unittest.TestCase):
             self.assertIn("auto-scope", rules)
             self.assertIn("auto-protected", rules)
             self.assertTrue(all(not f.notice and f.hint for f in findings))
+
+    def test_verify_autonomous_pr_resolves_github_merge_ref_head_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            _setup_autonomous_branch(root, reviewer="ci-pending")
+            _run_git(root, "checkout", "--detach", "main")
+            _run_git(root, "merge", "--no-ff", "ai/t1", "-m", "Merge ai/t1 into main")
+
+            policy = _make_policy(enabled=True, review_gates=["ci"])
+            self.assertEqual(
+                verify_autonomous_pr(
+                    root,
+                    policy,
+                    base="main",
+                    head_ref="ai/t1",
+                    env={"GITHUB_REF": "refs/pull/1/merge"},
+                ),
+                (),
+            )
+            findings = verify_autonomous_pr(
+                root,
+                policy,
+                base="main",
+                head_ref="ai/t1",
+                env={},
+            )
+            self.assertTrue(any(f.rule == "auto-trailer" and f.hint for f in findings))
 
 
 class AutoCiReviewTests(unittest.TestCase):
@@ -585,6 +614,71 @@ class AutoCiReviewTests(unittest.TestCase):
             self.assertIn("HTTP 401", unauth_res.message)
             self.assertNotIn("super-secret-value", unauth_res.message)
             self.assertIn("[REDACTED]", unauth_res.message)
+
+    def test_auto_ci_review_resolves_github_merge_ref_and_sets_user_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            fp = _setup_autonomous_branch(root, reviewer="ci-pending")
+            _run_git(root, "checkout", "--detach", "main")
+            _run_git(root, "merge", "--no-ff", "ai/t1", "-m", "Merge ai/t1 into main")
+
+            seen_reqs: list[urllib.request.Request] = []
+
+            def _ok_http(req: urllib.request.Request, **_k: object) -> _FakeHttpResponse:
+                seen_reqs.append(req)
+                return _FakeHttpResponse(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        f"---\nverdict: pass\nreviewer: openai/gpt-5\ndiff_sha256: {fp}\n---\n"
+                                        "## Findings\nAll good.\n"
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                )
+
+            policy = _make_policy(
+                ci_review={
+                    "reviewers": {
+                        "openai/gpt-5": {
+                            "provider": "openai_compat",
+                            "model": "gpt-5",
+                        },
+                        "anthropic/claude-sonnet-4": {
+                            "provider": "anthropic",
+                            "model": "claude-sonnet-4",
+                        },
+                        "google/gemini-2.5-flash": {
+                            "provider": "google",
+                            "model": "gemini-2.5-flash",
+                        },
+                    }
+                }
+            )
+            res = auto_ci_review(
+                root,
+                policy,
+                base="main",
+                head_ref="ai/t1",
+                http_opener=_ok_http,
+                env={
+                    "GITHUB_REF": "refs/pull/1/merge",
+                    "AI_REVIEW_API_KEY": "sk-test",
+                },
+            )
+            self.assertTrue(res.passed, res.message)
+            self.assertEqual(len(seen_reqs), 1)
+            self.assertEqual(seen_reqs[0].get_header("User-agent"), "ai-guard-ci-review/1.0")
+            for spec in policy.autonomy.ci_review.reviewers:
+                req, _url = _build_provider_request(
+                    spec, "sk-test", "prompt", max_output_tokens=100
+                )
+                self.assertEqual(req.get_header("User-agent"), "ai-guard-ci-review/1.0")
 
 
 class GitHubRemoteProbeTests(unittest.TestCase):
