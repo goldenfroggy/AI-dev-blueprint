@@ -46,9 +46,17 @@ Project rules for AI-assisted development, enforced by `ai-guard`.
 2. Read only `.verify/REVIEW_BUNDLE.md` (embeds `docs/prompts/02-review.md`, spec, `docs/ARCHITECTURE.md`, `REPORT.md`, and diff).
 3. Write the verdict to `.verify/REVIEW.md` (`verdict: pass` or `verdict: fail`, `reviewer`, `diff_sha256`).
 
+## Autonomous mode (opt-in)
+
+- Active only when `autonomy.enabled` is `true` and a human starts a session (`ai-guard auto start`). Manual workflows stay unchanged otherwise.
+- Human-only: `ai-guard auto start [--executor V/M]`, `ai-guard auto resume [--spec PATH]`.
+- Session loop: `ai-guard auto next` → TDD + `ai-guard verify` → `ai-guard auto review` → `ai-guard auto ship` (never raw `git commit` or `git push`).
+- Kill switch and status: `ai-guard auto stop`, `ai-guard auto status`.
+
 ## Pointers
 
 - Architecture and module boundaries: `docs/ARCHITECTURE.md`
 - Feature status map: `docs/FEATURE_MAP.md`
 - Spec template and active specs: `docs/specs/_TEMPLATE.md`, `docs/specs/`
 - Role prompts: `docs/prompts/00-kickoff.md`, `docs/prompts/01-interview.md`, `docs/prompts/02-review.md`
+- Autonomous queue and runbook (when enabled): `docs/BACKLOG.md`, `docs/prompts/03-autonomous.md`

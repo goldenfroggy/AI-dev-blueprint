@@ -95,6 +95,7 @@ Human config-change sequence: `unlock` → edit → `verify` → commit → `loc
 | :--- | :--- | :--- |
 | `.verify/` guard | `--staged` | Any path under `.verify/` is staged |
 | hooksPath | `--working`, `--staged` | `git config --get core.hooksPath` is not `.githooks` |
+| `check --pre-push` | `--pre-push` | When `autonomy.enabled` and not `unlocked`: blocks pushes to `autonomy.base`, tags, deletions, non-fast-forward updates, and non-`<branch_prefix>*` pushes when `state.auto`; see [autonomy.md](autonomy.md) |
 
 ### 2.7 Output
 
