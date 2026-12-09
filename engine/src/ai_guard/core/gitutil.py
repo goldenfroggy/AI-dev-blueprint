@@ -205,12 +205,17 @@ class NumstatEntry:
     is_binary: bool
 
 
-def diff_name_status(repo_root: Path, base: str) -> tuple[tuple[str, str], ...]:
-    """Return (status, normalized_path) pairs from `git diff <base> --name-status --no-renames -z`."""
-    result = run_git(
-        ["diff", base, "--name-status", "--no-renames", "-z"],
-        cwd=repo_root,
-    )
+def diff_name_status(
+    repo_root: Path,
+    base: str,
+    head: str | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Return (status, normalized_path) pairs from `git diff <base> [<head>] --name-status --no-renames -z`."""
+    args = ["diff", base]
+    if head is not None:
+        args.append(head)
+    args.extend(["--name-status", "--no-renames", "-z"])
+    result = run_git(args, cwd=repo_root)
     tokens = result.stdout.split("\0")
     if tokens and tokens[-1] == "":
         tokens.pop()
@@ -500,6 +505,59 @@ def rebase_onto(repo_root: Path, upstream: str) -> tuple[bool, str]:
     )
     run_git(["rebase", "--abort"], cwd=repo_root, check=False)
     return False, detail
+
+
+def get_merge_base(repo_root: Path, ref_a: str, ref_b: str = "HEAD") -> str:
+    """Return the merge-base commit SHA between ref_a and ref_b."""
+    result = run_git(["merge-base", ref_a, ref_b], cwd=repo_root)
+    sha = result.stdout.strip()
+    if not sha:
+        raise GitError(f"Unable to determine merge-base between {ref_a} and {ref_b}")
+    return sha
+
+
+def list_changed_paths_range(
+    repo_root: Path,
+    anchor: str,
+    head_ref: str = "HEAD",
+) -> tuple[str, ...]:
+    """Return normalized repo-relative paths changed between anchor and head_ref."""
+    result = run_git(
+        ["diff", "--name-only", "--no-renames", "-z", anchor, head_ref],
+        cwd=repo_root,
+    )
+    return tuple(
+        normalize_path(entry)
+        for entry in result.stdout.split("\0")
+        if entry
+    )
+
+
+def ls_tree_blobs(
+    repo_root: Path,
+    tree_ref: str,
+    paths: Sequence[str],
+) -> dict[str, str]:
+    """Return {normalized_path: blob_sha} at tree_ref in a single ls-tree invocation."""
+    if not paths:
+        return {}
+    wanted = {normalize_path(p) for p in paths if normalize_path(p)}
+    if not wanted:
+        return {}
+    result = run_git(["ls-tree", "-r", "-z", tree_ref], cwd=repo_root)
+    blobs: dict[str, str] = {}
+    for entry in result.stdout.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, raw_path = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 3:
+            continue
+        blob_sha = parts[2]
+        norm = normalize_path(raw_path)
+        if norm in wanted:
+            blobs[norm] = blob_sha
+    return blobs
 
 
 def push_branch(repo_root: Path, remote: str, branch: str) -> None:

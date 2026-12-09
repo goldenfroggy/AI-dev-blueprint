@@ -1,0 +1,41 @@
+name: ai-review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: ["{{ autonomy_base | default('main') }}"]
+
+concurrency:
+  group: "ai-review-${{ '{{' }} github.event.pull_request.number {{ '}}' }}"
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: ai-guard/review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Reject fork PRs without secrets
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        shell: bash
+        run: |
+          echo "Fork PRs cannot access CI reviewer secrets." >&2
+          echo "fix: open the PR from a branch in the base repository or have a maintainer review manually." >&2
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - run: uv tool install "{{ engine_source }}@engine-v{{ engine_series }}#subdirectory=engine"
+      - name: Run CI cross-vendor review
+        env:
+          GH_TOKEN: ${{ '{{' }} github.token {{ '}}' }}
+          AI_REVIEW_API_KEY: ${{ '{{' }} secrets.AI_REVIEW_API_KEY {{ '}}' }}
+        run: >
+          ai-guard auto ci-review
+          --base "origin/${{ '{{' }} github.base_ref {{ '}}' }}"
+          --head-ref "${{ '{{' }} github.head_ref {{ '}}' }}"
+          --pr "${{ '{{' }} github.event.pull_request.number {{ '}}' }}"
+          --comment

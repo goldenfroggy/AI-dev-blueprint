@@ -11,6 +11,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ai_guard.core.ci_review import GhRunner
 
 from ai_guard import __version__
 from ai_guard.adapters import enabled_owned_paths
@@ -20,7 +24,11 @@ from ai_guard.core.backlog import (
     is_dependency_satisfied,
     load_backlog,
 )
-from ai_guard.core.fingerprint import compute_tree_fingerprint
+from ai_guard.core.fingerprint import (
+    compute_range_fingerprint,
+    compute_tree_fingerprint,
+    compute_working_range_fingerprint,
+)
 from ai_guard.core.frontmatter import FrontmatterError, dump_frontmatter, parse_frontmatter
 from ai_guard.core.gitutil import (
     GitError,
@@ -603,6 +611,7 @@ def auto_start(
     *,
     executor: str | None = None,
     now: datetime | None = None,
+    gh_runner: GhRunner | None = None,
 ) -> AutoCommandResult:
     """Start an autonomous session after validating preconditions, backlog, and reviewer."""
     if not policy.autonomy.enabled:
@@ -680,6 +689,45 @@ def auto_start(
                 ),
             )
 
+    from ai_guard.core.ci_review import (
+        RemoteProbeError,
+        check_github_base_protection,
+        check_remote_autonomy_pause,
+    )
+
+    prot_ok, prot_detail, prot_fix = check_github_base_protection(
+        repo_root,
+        policy,
+        gh_runner=gh_runner,
+    )
+    if not prot_ok:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"{prot_detail}; fix: "
+                f"{prot_fix or 'enable GitHub Ruleset protection on base branch'}"
+            ),
+        )
+
+    try:
+        paused, pause_url, pause_title = check_remote_autonomy_pause(
+            repo_root,
+            gh_runner=gh_runner,
+        )
+    except RemoteProbeError as exc:
+        return AutoCommandResult(passed=False, message=str(exc))
+
+    if paused:
+        label = pause_url or pause_title or "autonomy-paused"
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"remote autonomy-paused issue is open ({label}); "
+                "fix: resolve/merge any revert PR and close the 'autonomy-paused' issue on GitHub, "
+                "then run 'ai-guard auto resume'"
+            ),
+        )
+
     dt = _utc_now(now)
     ts = _utc_now_iso(dt)
     base_run_id = dt.strftime("%Y%m%d-%H%M%S")
@@ -729,6 +777,7 @@ def auto_next(
     policy: Policy,
     *,
     now: datetime | None = None,
+    gh_runner: GhRunner | None = None,
 ) -> AutoCommandResult:
     """Pick the next ready backlog task and start it in an isolated sibling worktree."""
     if not policy.autonomy.enabled:
@@ -776,6 +825,44 @@ def auto_next(
         )
 
     main_root = get_main_repo_root(repo_root)
+    from ai_guard.core.ci_review import RemoteProbeError, check_remote_autonomy_pause
+
+    try:
+        paused, pause_url, pause_title = check_remote_autonomy_pause(
+            main_root,
+            gh_runner=gh_runner,
+        )
+    except RemoteProbeError as exc:
+        return AutoCommandResult(passed=False, message=str(exc))
+
+    if paused:
+        issue_ref = pause_url or pause_title or "autonomy-paused"
+        pause_reason = f"remote autonomy-paused issue {issue_ref}"
+        write_auto_stop(main_root, pause_reason, timestamp=ts)
+        stopped_state = replace(
+            current,
+            active=False,
+            stopped=True,
+            stop_reason=pause_reason,
+        )
+        save_auto_state(main_root, stopped_state)
+        append_auto_log(
+            main_root,
+            run_id=stopped_state.run_id,
+            event="auto_stop",
+            detail=pause_reason,
+            now=dt,
+        )
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"autonomous session paused remotely ({issue_ref}); "
+                "fix: review/merge the revert PR on GitHub, close the 'autonomy-paused' issue, "
+                "and ask a human to run 'ai-guard auto resume'"
+            ),
+            auto_state=stopped_state,
+        )
+
     head_sha = get_head_sha(main_root)
     if head_sha is None:
         return AutoCommandResult(
@@ -1850,6 +1937,7 @@ def auto_ship(
     now: datetime | None = None,
     verify_runner: CommandRunner | None = None,
     cwd: Path | None = None,
+    gh_runner: GhRunner | None = None,
 ) -> AutoCommandResult:
     """Verify, commit with trailers, rebase onto base, push branch, open PR, and clean worktree."""
     if not policy.autonomy.enabled:
@@ -1986,11 +2074,24 @@ def auto_ship(
     dirty = list_dirty_paths_vs_head(repo_root, ignore_verify=True)
     head_sha = get_head_sha(repo_root)
     has_existing_commit = bool(head_sha and state.base and head_sha != state.base)
+    range_fp = (
+        compute_range_fingerprint(repo_root, state.base, "HEAD").fingerprint
+        if has_existing_commit and state.base
+        else None
+    )
 
     report_fresh = report.head == fp.head and report.fingerprint == fp.fingerprint
     retry_committed = False
     if report_fresh:
-        attested_fp = fp.fingerprint
+        if dirty and has_existing_commit and state.base:
+            attested_fp = compute_working_range_fingerprint(
+                repo_root, state.base
+            ).fingerprint
+        elif not dirty and has_existing_commit and range_fp is not None:
+            attested_fp = range_fp
+        else:
+            attested_fp = fp.fingerprint
+        review_fp = fp.fingerprint
     else:
         head_msg = (
             run_git(["log", "-1", "--format=%B", "HEAD"], cwd=repo_root).stdout.strip()
@@ -2001,10 +2102,14 @@ def auto_ship(
             not dirty
             and has_existing_commit
             and f"AI-Task: {state.task_id}" in head_msg
-            and f"AI-Fingerprint: {report.fingerprint}" in head_msg
+            and (
+                f"AI-Fingerprint: {report.fingerprint}" in head_msg
+                or (range_fp is not None and f"AI-Fingerprint: {range_fp}" in head_msg)
+            )
         ):
             retry_committed = True
-            attested_fp = report.fingerprint
+            attested_fp = range_fp or report.fingerprint
+            review_fp = report.fingerprint
         else:
             return AutoCommandResult(
                 passed=False,
@@ -2025,7 +2130,7 @@ def auto_ship(
     local_review = "local" in policy.autonomy.review_gates
     review_verdict: ReviewVerdict | None = None
     if local_review:
-        review_findings = check_review_gate(repo_root, state, attested_fp)
+        review_findings = check_review_gate(repo_root, state, review_fp)
         if has_blocking_findings(review_findings):
             return AutoCommandResult(
                 passed=False,
@@ -2140,6 +2245,8 @@ def auto_ship(
             )
 
         new_base_sha = resolve_ref(repo_root, upstream_ref) or state.base
+        if new_base_sha:
+            run_git(["reset", "--soft", new_base_sha], cwd=repo_root)
         state = replace(state, base=new_base_sha, phase="execute")
         save_state(repo_root, state)
 
@@ -2211,15 +2318,31 @@ def auto_ship(
             fingerprint=attested_fp,
         )
         try:
-            commit_staged(repo_root, refreshed_msg, amend=True)
+            commit_staged(repo_root, refreshed_msg, amend=False)
         except GitError as exc:
             return AutoCommandResult(
                 passed=False,
                 message=(
-                    f"failed to update commit trailers after rebase ({exc}); "
+                    f"failed to create commit after rebase ({exc}); "
                     "fix: resolve git error and re-run 'ai-guard auto ship'"
                 ),
             )
+
+    from ai_guard.core.ci_review import check_github_base_protection
+
+    prot_ok, prot_detail, prot_fix = check_github_base_protection(
+        repo_root,
+        policy,
+        gh_runner=gh_runner,
+    )
+    if not prot_ok:
+        return AutoCommandResult(
+            passed=False,
+            message=(
+                f"refusing to push because {prot_detail}; fix: "
+                f"{prot_fix or 'enable GitHub Ruleset protection on base branch'}"
+            ),
+        )
 
     try:
         push_branch(repo_root, "origin", branch)

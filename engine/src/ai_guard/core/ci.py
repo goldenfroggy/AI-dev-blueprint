@@ -37,6 +37,7 @@ class CiResult:
     protected_notices: tuple[Finding, ...]
     stack_result: StackRunResult
     summary_written: bool
+    autonomy_findings: tuple[Finding, ...] = ()
 
 
 def build_ci_diff_range(base: str) -> str:
@@ -69,6 +70,7 @@ def run_ci(
     policy: Policy,
     *,
     base: str,
+    head_ref: str | None = None,
     adapter_drift_check: AdapterDriftFn | None = None,
     range_checker: RangeCheckerFn | None = None,
     runner: CommandRunner | None = None,
@@ -120,9 +122,26 @@ def run_ci(
         runner=runner,
     )
 
+    autonomy_findings: tuple[Finding, ...] = ()
+    cleaned_head = (head_ref or "").strip()
+    if (
+        policy.autonomy.enabled
+        and cleaned_head
+        and cleaned_head.startswith(policy.autonomy.branch_prefix)
+    ):
+        from ai_guard.core.ci_review import verify_autonomous_pr
+
+        autonomy_findings = verify_autonomous_pr(
+            repo_root,
+            policy,
+            base=base,
+            head_ref=cleaned_head,
+        )
+
     passed = (
         not has_blocking_findings(drift_findings)
         and not has_blocking_findings(range_findings)
+        and not has_blocking_findings(autonomy_findings)
         and stack_result.passed
     )
     return CiResult(
@@ -133,6 +152,7 @@ def run_ci(
         protected_notices=protected_notices,
         stack_result=stack_result,
         summary_written=summary_written,
+        autonomy_findings=autonomy_findings,
     )
 
 
@@ -143,6 +163,8 @@ def format_ci_result(result: CiResult) -> str:
         sections.append(format_findings(result.drift_findings))
     if result.range_findings:
         sections.append(format_findings(result.range_findings))
+    if result.autonomy_findings:
+        sections.append(format_findings(result.autonomy_findings))
     if result.stack_result.failed is not None:
         sections.append(format_stack_failure(result.stack_result.failed))
     count = len(result.stack_result.results)

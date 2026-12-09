@@ -1,0 +1,95 @@
+name: ai-red-main
+on:
+  workflow_run:
+    workflows: ["ai-guard"]
+    types: [completed]
+    branches: ["{{ autonomy_base | default('main') }}"]
+
+jobs:
+  revert-and-pause:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "{{ autonomy_base | default('main') }}"
+          fetch-depth: 0
+      - name: Revert red AI commit and pause autonomy
+        env:
+          GH_TOKEN: ${{ '{{' }} github.token {{ '}}' }}
+          HEAD_SHA: ${{ '{{' }} github.event.workflow_run.head_sha {{ '}}' }}
+          RUN_URL: ${{ '{{' }} github.event.workflow_run.html_url {{ '}}' }}
+          REPO_SLUG: ${{ '{{' }} github.repository {{ '}}' }}
+          BASE_BRANCH: "{{ autonomy_base | default('main') }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH_PREFIX="$(python3 -c "import json; d = json.load(open('.blueprint.json')); print(d.get('autonomy', {}).get('branch_prefix', 'ai/'))")"
+
+          IS_AI=0
+          if git log -1 --format=%B "$HEAD_SHA" | grep -q '^AI-Task:'; then
+            IS_AI=1
+          else
+            PULLS_JSON="$(gh api "repos/${REPO_SLUG}/commits/${HEAD_SHA}/pulls" || echo '[]')"
+            if python3 -c "import json, sys; prefix = sys.argv[1]; pulls = json.loads(sys.argv[2]); sys.exit(0 if any((p.get('head') or {}).get('ref', '').startswith(prefix) for p in pulls if isinstance(p, dict)) else 1)" "$BRANCH_PREFIX" "$PULLS_JSON"; then
+              IS_AI=1
+            fi
+          fi
+
+          if [ "$IS_AI" -ne 1 ]; then
+            echo "Commit $HEAD_SHA is not an autonomous merge; skipping revert and pause."
+            exit 0
+          fi
+
+          gh label create autonomy-paused --color B60205 --description "Autonomous mode paused after red base CI" || true
+          EXISTING_URL="$(gh issue list --label autonomy-paused --state open --json url --limit 1 --jq '.[0].url // ""')"
+
+          if [ -n "$EXISTING_URL" ]; then
+            gh issue comment "$EXISTING_URL" --body "Additional failing \`ai-guard\` run on \`${BASE_BRANCH}\` (\`${HEAD_SHA}\`): ${RUN_URL}"
+            exit 0
+          fi
+
+          SHORT_SHA="${HEAD_SHA:0:8}"
+          REVERT_BRANCH="revert/ai-${SHORT_SHA}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          REVERT_NOTE=""
+          git checkout -b "$REVERT_BRANCH" "origin/${BASE_BRANCH}"
+          PARENT_COUNT="$(git show -s --format=%P "$HEAD_SHA" | wc -w | tr -d ' ')"
+          REVERT_ARGS=(revert --no-edit)
+          if [ "$PARENT_COUNT" -gt 1 ]; then
+            REVERT_ARGS+=(-m 1)
+          fi
+          REVERT_ARGS+=("$HEAD_SHA")
+
+          if git "${REVERT_ARGS[@]}"; then
+            git push origin "$REVERT_BRANCH"
+            PR_URL="$(gh pr create --base "$BASE_BRANCH" --head "$REVERT_BRANCH" --title "revert: AI commit ${SHORT_SHA} broke ${BASE_BRANCH}" --body "Automated revert of failing autonomous commit \`${HEAD_SHA}\`.\n\nFailing run: ${RUN_URL}")"
+            REVERT_NOTE="- **Revert PR:** ${PR_URL}"
+          else
+            git revert --abort || true
+            REVERT_NOTE="- **Revert status:** Automatic revert of \`${HEAD_SHA}\` hit merge conflicts; manual revert is required."
+          fi
+
+          gh issue create \
+            --label autonomy-paused \
+            --title "[ai-guard] Autonomy paused: red ${BASE_BRANCH} (${SHORT_SHA})" \
+            --body "$(cat <<EOF
+          Autonomous mode has been paused because \`ai-guard\` failed on \`${BASE_BRANCH}\` after an AI merge.
+
+          - **Failing commit:** \`${HEAD_SHA}\`
+          - **Workflow run:** ${RUN_URL}
+          ${REVERT_NOTE}
+
+          ### Human resume steps
+          1. Merge or resolve the revert PR so \`${BASE_BRANCH}\` is green again.
+          2. Close this \`autonomy-paused\` issue.
+          3. Run \`ai-guard auto resume\` locally to resume autonomous execution.
+          EOF
+          )"

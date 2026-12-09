@@ -122,6 +122,7 @@ class DoctorProbes:
     get_git_config: Callable[[Path, str], str | None] | None = None
     is_ancestor: Callable[[Path, str, str], bool] | None = None
     run_command: Callable[[Sequence[str], Path], tuple[int, str]] | None = None
+    gh_runner: Callable[[Sequence[str], Path], tuple[int, str, str]] | None = None
 
 
 def _preview_items(items: Sequence[str], *, limit: int = _PREVIEW_LIMIT) -> str:
@@ -713,6 +714,183 @@ def _check_harnesses(repo_root: Path, policy: Policy) -> tuple[DoctorCheck, ...]
     return tuple(checks)
 
 
+def _check_autonomy(
+    repo_root: Path,
+    policy: Policy,
+    probes: DoctorProbes,
+) -> tuple[DoctorCheck, ...]:
+    from ai_guard.core.autonomy import find_cross_vendor_reviewer
+    from ai_guard.core.ci_review import (
+        RemoteProbeError,
+        _default_gh_runner,
+        check_github_base_protection,
+        check_remote_autonomy_pause,
+    )
+    from ai_guard.core.review import extract_vendor
+
+    which_fn = shutil.which if probes.which is None else probes.which
+    gh_bin = which_fn("gh")
+    if probes.gh_runner is not None:
+        runner = probes.gh_runner
+    elif gh_bin is None:
+        def _missing_gh(_args: Sequence[str], _cwd: Path) -> tuple[int, str, str]:
+            return 127, "", "gh CLI not found on PATH"
+
+        runner = _missing_gh
+    else:
+        runner = _default_gh_runner
+    gates = policy.autonomy.review_gates
+    exec_vendor = extract_vendor(policy.autonomy.executor)
+
+    reviewer_ok = True
+    reviewer_details: list[str] = []
+    reviewer_fixes: list[str] = []
+
+    if "local" in gates:
+        if not policy.autonomy.reviewers:
+            reviewer_ok = False
+            reviewer_details.append("no local reviewers configured")
+            reviewer_fixes.append(
+                "unlock .blueprint.json and configure 'autonomy.reviewers'"
+            )
+        else:
+            if exec_vendor is not None:
+                local_rev = find_cross_vendor_reviewer(policy, policy.autonomy.executor)
+                candidates = (local_rev,) if local_rev is not None else ()
+                if not candidates:
+                    reviewer_ok = False
+                    reviewer_details.append(
+                        f"no cross-vendor local reviewer for executor {policy.autonomy.executor!r}"
+                    )
+                    reviewer_fixes.append(
+                        "add a reviewer from a different vendor to 'autonomy.reviewers'"
+                    )
+            else:
+                candidates = policy.autonomy.reviewers
+
+            if candidates:
+                available = [
+                    rev.id for rev in candidates if which_fn(rev.argv[0]) is not None
+                ]
+                if available:
+                    reviewer_details.append(f"local={', '.join(available)}")
+                else:
+                    missing_bins = ", ".join(rev.argv[0] for rev in candidates)
+                    reviewer_ok = False
+                    reviewer_details.append(
+                        f"local reviewer CLI missing on PATH ({missing_bins})"
+                    )
+                    reviewer_fixes.append(
+                        f"install {missing_bins} on PATH or update 'autonomy.reviewers'"
+                    )
+
+    if "ci" in gates:
+        ci_revs = policy.autonomy.ci_review.reviewers
+        if not ci_revs:
+            reviewer_ok = False
+            reviewer_details.append("autonomy.ci_review.reviewers is empty")
+            reviewer_fixes.append(
+                "unlock .blueprint.json and configure 'autonomy.ci_review.reviewers'"
+            )
+        elif exec_vendor is not None and not any(
+            extract_vendor(r.id) != exec_vendor for r in ci_revs
+        ):
+            reviewer_ok = False
+            reviewer_details.append(
+                f"no cross-vendor CI reviewer for executor {policy.autonomy.executor!r}"
+            )
+            reviewer_fixes.append(
+                "add a reviewer from a different vendor to 'autonomy.ci_review.reviewers'"
+            )
+        else:
+            reviewer_details.append(f"ci={', '.join(r.id for r in ci_revs)}")
+
+    reviewer_check = (
+        DoctorCheck("autonomy-reviewer", "ok", "; ".join(reviewer_details))
+        if reviewer_ok
+        else DoctorCheck(
+            "autonomy-reviewer",
+            "fail",
+            "; ".join(reviewer_details),
+            fix="; ".join(reviewer_fixes) + ".",
+        )
+    )
+
+    if gh_bin is None:
+        gh_auth_check = DoctorCheck(
+            "autonomy-gh-auth",
+            "fail",
+            "gh CLI not found on PATH",
+            fix="Install GitHub CLI 'gh' (https://cli.github.com/) and run 'gh auth login'.",
+        )
+    else:
+        auth_rc, _auth_out, auth_err = runner(["auth", "status"], repo_root)
+        if auth_rc == 0:
+            gh_auth_check = DoctorCheck(
+                "autonomy-gh-auth",
+                "ok",
+                f"authenticated ({gh_bin})",
+            )
+        else:
+            detail = auth_err.strip() or f"gh auth status exited {auth_rc}"
+            gh_auth_check = DoctorCheck(
+                "autonomy-gh-auth",
+                "fail",
+                f"gh not authenticated ({detail})",
+                fix="Run 'gh auth login' with a token scoped to contents, pull_requests, and issues.",
+            )
+
+    prot_ok, prot_detail, prot_fix = check_github_base_protection(
+        repo_root,
+        policy,
+        gh_runner=runner,
+    )
+    prot_check = (
+        DoctorCheck("autonomy-base-protection", "ok", prot_detail)
+        if prot_ok
+        else DoctorCheck(
+            "autonomy-base-protection",
+            "fail",
+            prot_detail,
+            fix=prot_fix
+            or f"Enable GitHub Ruleset on '{policy.autonomy.base}' with PRs, no force push, and required checks.",
+        )
+    )
+
+    try:
+        paused, pause_url, pause_title = check_remote_autonomy_pause(
+            repo_root,
+            gh_runner=runner,
+        )
+    except RemoteProbeError as exc:
+        pause_check = DoctorCheck(
+            "autonomy-remote-pause",
+            "fail",
+            str(exc),
+            fix="Run 'gh auth login' and verify GitHub repository access.",
+        )
+    else:
+        if paused:
+            label = pause_url or pause_title or "open autonomy-paused issue"
+            pause_check = DoctorCheck(
+                "autonomy-remote-pause",
+                "fail",
+                f"remote autonomy paused ({label})",
+                fix=(
+                    "Review/merge the revert PR on GitHub, close the 'autonomy-paused' issue, "
+                    "then run 'ai-guard auto resume'."
+                ),
+            )
+        else:
+            pause_check = DoctorCheck(
+                "autonomy-remote-pause",
+                "ok",
+                "no open 'autonomy-paused' issue",
+            )
+
+    return (reviewer_check, gh_auth_check, prot_check, pause_check)
+
+
 def _check_task_state(
     repo_root: Path,
     state: TaskState | None,
@@ -820,6 +998,8 @@ def run_doctor(
             checks.extend(_check_harnesses(repo_root, policy))
 
         checks.append(_check_task_state(repo_root, state, state_error, active_probes))
+        if policy is not None and policy.autonomy.enabled:
+            checks.extend(_check_autonomy(repo_root, policy, active_probes))
     elif policy is not None:
         checks.append(_check_adapter_drift(repo_root, policy))
 

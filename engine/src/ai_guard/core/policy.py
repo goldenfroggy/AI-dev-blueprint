@@ -26,6 +26,11 @@ DEFAULT_AUTONOMY_BRANCH_PREFIX: str = "ai/"
 DEFAULT_AUTONOMY_BACKLOG: str = "docs/BACKLOG.md"
 DEFAULT_AUTONOMY_MERGE: Literal["manual", "auto"] = "manual"
 DEFAULT_AUTONOMY_REVIEW_GATES: tuple[str, ...] = ("local",)
+DEFAULT_CI_REVIEW_API_KEY_ENV: str = "AI_REVIEW_API_KEY"
+DEFAULT_CI_REVIEW_MAX_DIFF_BYTES: int = 100_000
+DEFAULT_CI_REVIEW_MAX_OUTPUT_TOKENS: int = 2048
+DEFAULT_CI_REVIEW_TIMEOUT_SECONDS: int = 120
+DEFAULT_CI_REVIEW_MAX_REVIEWS_PER_PR: int = 5
 
 _REQUIRED_KEYS = frozenset(
     {
@@ -65,8 +70,21 @@ _AUTONOMY_KEYS = frozenset(
         "reviewers",
         "budgets",
         "notifications",
+        "ci_review",
     }
 )
+_AUTONOMY_CI_REVIEW_KEYS = frozenset(
+    {
+        "reviewers",
+        "max_diff_bytes",
+        "max_output_tokens",
+        "timeout_seconds",
+        "max_reviews_per_pr",
+    }
+)
+_CI_REVIEWER_KEYS = frozenset({"provider", "model", "base_url", "api_key_env"})
+_CI_REVIEW_PROVIDERS = frozenset({"openai_compat", "anthropic", "google"})
+_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _AUTONOMY_BUDGET_KEYS = frozenset(
     {
         "max_task_iterations",
@@ -181,6 +199,28 @@ class ReviewerCommandConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class CiReviewerSpec:
+    """Configured HTTP CI reviewer specification keyed by vendor/model."""
+
+    id: str
+    provider: Literal["openai_compat", "anthropic", "google"]
+    model: str
+    base_url: str | None = None
+    api_key_env: str = DEFAULT_CI_REVIEW_API_KEY_ENV
+
+
+@dataclass(frozen=True, slots=True)
+class AutonomyCiReviewConfig:
+    """Optional CI cross-vendor review configuration from .blueprint.json."""
+
+    reviewers: tuple[CiReviewerSpec, ...] = ()
+    max_diff_bytes: int = DEFAULT_CI_REVIEW_MAX_DIFF_BYTES
+    max_output_tokens: int = DEFAULT_CI_REVIEW_MAX_OUTPUT_TOKENS
+    timeout_seconds: int = DEFAULT_CI_REVIEW_TIMEOUT_SECONDS
+    max_reviews_per_pr: int = DEFAULT_CI_REVIEW_MAX_REVIEWS_PER_PR
+
+
+@dataclass(frozen=True, slots=True)
 class AutonomyConfig:
     """Optional autonomous mode configuration from .blueprint.json."""
 
@@ -194,6 +234,7 @@ class AutonomyConfig:
     reviewers: tuple[ReviewerCommandConfig, ...] = ()
     budgets: AutonomyBudgetsConfig = AutonomyBudgetsConfig()
     notifications: AutonomyNotificationsConfig = AutonomyNotificationsConfig()
+    ci_review: AutonomyCiReviewConfig = AutonomyCiReviewConfig()
 
 
 @dataclass(frozen=True, slots=True)
@@ -672,6 +713,129 @@ def _parse_autonomy_reviewers(
     return tuple(reviewers)
 
 
+def _parse_ci_reviewer_spec(
+    raw_id: object,
+    raw_spec: object,
+    source: str,
+) -> CiReviewerSpec:
+    reviewer_id = _validate_vendor_model(
+        raw_id, f"autonomy.ci_review.reviewers[{raw_id!r}]", source
+    )
+    field_prefix = f"autonomy.ci_review.reviewers.{reviewer_id}"
+    if not isinstance(raw_spec, dict):
+        raise PolicyError(f"{source}: {field_prefix!r} must be an object")
+    unknown = sorted(set(raw_spec.keys()) - _CI_REVIEWER_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: {field_prefix!r} has unknown key(s): {', '.join(unknown)}"
+        )
+
+    provider = raw_spec.get("provider")
+    if not isinstance(provider, str) or provider not in _CI_REVIEW_PROVIDERS:
+        raise PolicyError(
+            f"{source}: '{field_prefix}.provider' must be one of "
+            "'openai_compat', 'anthropic', or 'google'"
+        )
+
+    model = _require_non_empty_str(
+        raw_spec.get("model"), f"{field_prefix}.model", source
+    )
+    if any(ch.isspace() for ch in model):
+        raise PolicyError(
+            f"{source}: '{field_prefix}.model' must not contain whitespace ({model!r})"
+        )
+
+    raw_base_url = raw_spec.get("base_url")
+    if raw_base_url is None:
+        base_url: str | None = None
+    else:
+        base_url = _require_non_empty_str(
+            raw_base_url, f"{field_prefix}.base_url", source
+        )
+        if (
+            not base_url.startswith("https://")
+            or len(base_url) <= len("https://")
+            or any(ch.isspace() for ch in base_url)
+        ):
+            raise PolicyError(
+                f"{source}: '{field_prefix}.base_url' must be an https:// URL without whitespace"
+            )
+
+    if "api_key_env" in raw_spec and raw_spec["api_key_env"] is not None:
+        api_key_env = _require_non_empty_str(
+            raw_spec["api_key_env"], f"{field_prefix}.api_key_env", source
+        )
+        if _ENV_VAR_RE.match(api_key_env) is None:
+            raise PolicyError(
+                f"{source}: '{field_prefix}.api_key_env' must match ^[A-Z][A-Z0-9_]*$ ({api_key_env!r})"
+            )
+    elif "api_key_env" in raw_spec:
+        raise PolicyError(
+            f"{source}: '{field_prefix}.api_key_env' must match ^[A-Z][A-Z0-9_]*$"
+        )
+    else:
+        api_key_env = DEFAULT_CI_REVIEW_API_KEY_ENV
+
+    return CiReviewerSpec(
+        id=reviewer_id,
+        provider=provider,  # type: ignore[arg-type]
+        model=model,
+        base_url=base_url,
+        api_key_env=api_key_env,
+    )
+
+
+def _parse_autonomy_ci_review(
+    value: object,
+    source: str,
+) -> AutonomyCiReviewConfig:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: 'autonomy.ci_review' must be an object")
+
+    unknown = sorted(set(value.keys()) - _AUTONOMY_CI_REVIEW_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"{source}: 'autonomy.ci_review' has unknown key(s): {', '.join(unknown)}"
+        )
+
+    if "reviewers" in value:
+        raw_reviewers = value["reviewers"]
+        if not isinstance(raw_reviewers, dict):
+            raise PolicyError(
+                f"{source}: 'autonomy.ci_review.reviewers' must be an object"
+            )
+        reviewers = tuple(
+            _parse_ci_reviewer_spec(raw_id, raw_spec, source)
+            for raw_id, raw_spec in raw_reviewers.items()
+        )
+    else:
+        reviewers = ()
+
+    defaults = AutonomyCiReviewConfig()
+    int_fields = (
+        "max_diff_bytes",
+        "max_output_tokens",
+        "timeout_seconds",
+        "max_reviews_per_pr",
+    )
+    parsed_ints: dict[str, int] = {}
+    for key in int_fields:
+        if key not in value:
+            parsed_ints[key] = getattr(defaults, key)
+            continue
+        raw_val = value[key]
+        if not _is_strict_int(raw_val) or raw_val < 1:
+            raise PolicyError(
+                f"{source}: 'autonomy.ci_review.{key}' must be an integer >= 1"
+            )
+        parsed_ints[key] = raw_val
+
+    return AutonomyCiReviewConfig(
+        reviewers=reviewers,
+        **parsed_ints,
+    )
+
+
 def _parse_autonomy(value: object, source: str) -> AutonomyConfig:
     if not isinstance(value, dict):
         raise PolicyError(f"{source}: 'autonomy' must be an object")
@@ -748,6 +912,11 @@ def _parse_autonomy(value: object, source: str) -> AutonomyConfig:
         if "notifications" in value
         else AutonomyNotificationsConfig()
     )
+    ci_review = (
+        _parse_autonomy_ci_review(value["ci_review"], source)
+        if "ci_review" in value
+        else AutonomyCiReviewConfig()
+    )
 
     return AutonomyConfig(
         enabled=enabled,
@@ -760,6 +929,7 @@ def _parse_autonomy(value: object, source: str) -> AutonomyConfig:
         reviewers=reviewers,
         budgets=budgets,
         notifications=notifications,
+        ci_review=ci_review,
     )
 
 
