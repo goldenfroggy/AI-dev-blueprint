@@ -1,0 +1,13 @@
+# Autonomous Backlog
+
+Add `APPROVED` Tier 2 specs here to opt them into autonomous execution (`ai-guard auto start` -> `ai-guard auto next`).
+
+- Approving a spec (`status: APPROVED`) alone does **not** enqueue it; only specs listed below run autonomously.
+- Syntax: `- [ ] docs/specs/<feature>.md` with optional `(depends: docs/specs/prereq.md, ...)`.
+- Any queued spec whose `touch` list overlaps protected files is refused with `needs-human`.
+- `ai-guard` never edits this file; runtime status (`done`, `stuck`, `needs_human`) is tracked in `.git/ai-guard/auto-state.json`.
+
+<!-- Example entries (uncomment and replace with your approved specs):
+- [ ] docs/specs/feature-a.md
+- [ ] docs/specs/feature-b.md (depends: docs/specs/feature-a.md)
+-->

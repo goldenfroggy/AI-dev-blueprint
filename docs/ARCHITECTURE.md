@@ -18,7 +18,7 @@ It is a hybrid monorepo:
 2. **Referee outside the workspace.** Enforcement logic lives in the engine and in CI, not in files the agent edits.
 3. **Floor over ceiling.** Correctness is decided by the harness-independent floor (pre-commit + CI). Harness hooks only give earlier, cheaper feedback.
 4. **Shift-left to local (0 tokens).** Mechanical violations are blocked locally before Reviewer tokens or human attention are spent.
-5. **Human in the loop.** The human approves Specs, starts and finishes tasks, unlocks config, commits and pushes.
+5. **Human in the loop.** The human approves Specs, starts and finishes tasks, unlocks config, commits and pushes. [ADR 0009](adr/0009-autonomous-mode.md) amends this only during an opt-in, human-started autonomous session (`ai-guard auto start`), delegating `auto next`, `auto review`, and `auto ship` on `<branch_prefix>*` PRs while keeping spec approval, protected-file edits, release tags, and `auto start`/`resume` human-gated.
 6. **Cross-platform.** Windows (PowerShell, Git Bash), native Linux, and WSL (ext4 and `/mnt/*`). The engine runtime uses Python 3.10+ stdlib only. macOS is not tested.
 7. **Versioned, zero-friction upgrades.** Patch releases inside a project's compatible engine range apply without `copier update`. An engine outside the range fails loudly.
 8. **Actionable diagnostics.** Every blocking check, hook denial, drift error, and diagnostic failure must explain how to fix the issue (exact command or next step), not merely state that the action is forbidden.
@@ -33,6 +33,12 @@ Consequences:
 
 - The OS read-only lock is a speed bump, not a security boundary. The same user can undo it, and root ignores it.
 - Local attestation files are not signed, because any key would be readable by the agent. Pre-commit re-runs the fast checks; CI re-runs everything.
+
+**Autonomous mode (agent with push credentials):** When opt-in autonomous mode is enabled, the agent invokes `ai-guard auto ship` using `gh`/Git credentials on the same host. Local `PreShell` blocks and `.githooks/pre-push` remain speed bumps that a user-space process or `--no-verify` could bypass, so the enforcement boundary moves server-side to GitHub:
+
+- Narrow repository-scoped token (`Contents`, `Pull requests`, `Issues`, `Metadata` only; no `Administration`, `Workflows`, `Secrets`, `Variables`, or `Environments`).
+- GitHub Rulesets on `base` (PR required, strict status checks, no force push, no deletion), `refs/tags/*` (admin-only), and `<branch_prefix>*` (no force push).
+- Server-side `ai-guard ci --head-ref` verification of all 5 `AI-*` trailers, range `AI-Fingerprint`, `APPROVED` Tier 2 `AI-Spec`, `spec.touch` scope, and zero protected-file overlap on `<branch_prefix>*` PRs, paired with `ai-guard/review` and `ai-red-main.yml` auto-revert + `autonomy-paused` issue.
 
 ## 4. System context
 
@@ -52,8 +58,8 @@ flowchart LR
         CFG[".blueprint.json"]
         GEN["Generated bridges and hook configs"]
         SPEC["docs/specs/*.md"]
-        GH[".githooks/pre-commit"]
-        WF[".github/workflows/ai-guard.yml"]
+        GH[".githooks/pre-commit, pre-push"]
+        WF[".github/workflows/ai-guard.yml (+ ai-review, ai-red-main)"]
     end
     AG -- "hook JSON" --> AD
     EX -- "hook JSON / plugin" --> AD
@@ -99,6 +105,9 @@ ai-dev-blueprint/
 │   │   │   ├── task.py             # Phase state machine
 │   │   │   ├── spec_gate.py        # Touch scope, spec immutability, Tier 1 budget
 │   │   │   ├── review.py           # Review bundle and verdict
+│   │   │   ├── backlog.py          # docs/BACKLOG.md parser and dependency validator
+│   │   │   ├── autonomy.py         # Opt-in auto-PR loop, budgets, kill switch, auto ship
+│   │   │   ├── ci_review.py        # Autonomous PR verification, CI HTTP reviewer, GitHub probes
 │   │   │   └── ci.py               # `ai-guard ci` orchestration
 │   │   ├── stacks/
 │   │   │   ├── python.py
@@ -133,6 +142,7 @@ ai-dev-blueprint/
 | C# stack | `.NET 10` (`net10.0`), `.slnx`, locked `.csproj` `ProjectReference` boundaries, CPM + `packages.lock.json`, `dotnet` checks & guardrails | [stack-csharp.md](specs/stack-csharp.md) |
 | Media stack | `verify --runtime` (`ffprobe` metadata/constraints + `ffmpeg` null decode), `## Media evidence` in `REPORT.md`, local `doctor` FFmpeg checks | [stack-media.md](specs/stack-media.md) |
 | Clean-code gates | Opt-in Python `pytest --cov` and `vulture` gates, `pragma-no-cover` guardrail, `COVERAGE_FILE` isolation | [clean-code-gates.md](specs/clean-code-gates.md) |
+| Autonomous mode | Opt-in local auto-PR loop (`BACKLOG.md`, budgets, kill switch, `auto review`/`ship`), CI cross-vendor review, rulesets, red-`main` revert | [autonomy.md](specs/autonomy.md), [autonomy-ci.md](specs/autonomy-ci.md) |
 | CI | `ai-guard ci`, project workflow, blueprint workflow | [ci.md](specs/ci.md) |
 
 ## 7. Enforcement layers
@@ -142,10 +152,10 @@ ai-dev-blueprint/
 | L0 | `AGENTS.md` + generated bridges | Yes (loading) | Soft guidance |
 | L1 | OS read-only lock | No | Speed bump against direct edits |
 | L2 | Harness hooks through adapters | Yes | Real-time block and feedback |
-| L3 | Harness permission settings (user-level, for example the Antigravity terminal policy) | Yes | Extra approval prompts; documented only |
+| L3 | Harness permission settings (user-level, for example the Antigravity terminal policy) | Yes | Extra approval prompts; user-managed and documented only (no generated `permissions.allow`) |
 | L4 | `ai-guard verify`: checks + scope gate + REPORT (plus opt-in `--runtime` media checks) | No | Agent self-check and attestation |
-| L5 | Pre-commit `ai-guard check --staged` | No | **Floor**: re-runs guardrails and fast checks |
-| L6 | CI `ai-guard ci` | No | **Floor**: full re-run, server-side |
+| L5 | Pre-commit `ai-guard check --staged` and opt-in pre-push `ai-guard check --pre-push` | No | **Floor**: re-runs guardrails/fast checks and blocks unsafe pushes locally |
+| L6 | CI `ai-guard ci` (plus opt-in `ai-guard/review`, `ai-red-main`, GitHub Rulesets, narrow credential) | No | **Floor**: full re-run and autonomous PR/branch enforcement, server-side |
 
 Harness tiers:
 
@@ -161,10 +171,10 @@ Detail: [adapters.md](specs/adapters.md) and [task-workflow.md](specs/task-workf
 
 | Event | Fires | Decision |
 | :--- | :--- | :--- |
-| `PreEdit` | Before a file-write tool | Deny protected files, `.verify/**`, the active spec, and paths outside the touch scope (Tier 2). Review phase: deny all except `.verify/REVIEW.md` |
-| `PreShell` | Before a shell tool | Deny dangerous commands; ask the human for human-only commands; otherwise no opinion |
+| `PreEdit` | Before a file-write tool | Deny protected files, `.verify/**`, the active spec, paths outside the touch scope (Tier 2), and `BACKLOG.md` during active autonomous runs. Review phase: deny all except `.verify/REVIEW.md` (and deny `.verify/REVIEW.md` when `state.auto` is true) |
+| `PreShell` | Before a shell tool | Deny dangerous commands (and hard push bypasses when `autonomy.enabled`); ask the human for human-only commands (including `auto start`/`auto resume`); otherwise no opinion |
 | `PostEdit` | After a file-write tool | Report guardrail findings to the agent where the harness supports feedback |
-| `Stop` | Agent ends its turn | In the execute phase, keep the agent working until REPORT matches the current fingerprint |
+| `Stop` | Agent ends its turn | In the execute phase, keep the agent working until REPORT matches the current fingerprint; in an active non-stopped autonomous session, drive the `auto next` → `verify` → `auto review` → `auto ship` loop |
 
 ## 9. State and artifacts
 
@@ -174,8 +184,11 @@ Detail: [adapters.md](specs/adapters.md) and [task-workflow.md](specs/task-workf
 | `AGENTS.md`, `docs/prompts/*` | Yes | Yes | Copier, human |
 | Generated adapter files | Yes | Yes (implicit) | `ai-guard adapters sync` |
 | `docs/specs/<feature>.md` | Yes | Active spec during execute | `[Planner]`; human approves |
-| `<git-dir>/ai-guard/state.json` | No (inside `.git`) | n/a | `ai-guard task *`, `lock`, `unlock` |
-| `.verify/REPORT.md`, `REVIEW_BUNDLE.md`, `REVIEW.md` | No (gitignored) | n/a | `verify`, `task review`, `[Reviewer]` |
+| `docs/BACKLOG.md` | Yes | During active auto run (`PreEdit`) | Human (opt-in autonomous queue) |
+| `<git-dir>/ai-guard/state.json` | No (inside `.git`) | n/a | `ai-guard task *`, `auto *`, `lock`, `unlock` |
+| `<git-common-dir>/ai-guard/auto-state.json`, `AUTO_STOP` | No (inside `.git`) | n/a | `ai-guard auto *` (cross-worktree session state and kill switch) |
+| `.verify/REPORT.md`, `REVIEW_BUNDLE.md`, `REVIEW.md` | No (gitignored) | n/a | `verify`, `task review`, `[Reviewer]` / `auto review` |
+| `.verify/auto/run-*.jsonl` | No (gitignored) | n/a | `ai-guard auto *` session audit log |
 | `.verify/.coverage` | No (gitignored) | n/a | `verify` (`pytest-cov`, via `COVERAGE_FILE`) |
 | `.verify/media/**` | No (gitignored) | n/a | Project media render pipeline (verified by `verify --runtime`) |
 
@@ -194,7 +207,8 @@ stateDiagram-v2
 
 - **Idle** is the human mode. Agents may edit, except protected files. Pre-commit runs guardrails and fast checks only; partial commits are allowed. CI runs everything.
 - **Tier 1 (micro)**: `task start --micro [--worktree]`, at most `tier1_max_lines` changed lines, verify green, human reviews the diff, commit.
-- **Tier 2 (spec)**: Interview → Spec `APPROVED` → `task start <spec> [--worktree]` → Executor (TDD + verify) → `task review` → Reviewer in fresh context writes `REVIEW.md` → human commits → `task done [--worktree TARGET]`. Parallel tasks run safely in sibling `<parent>/<repo>-worktrees/<task_id>` worktrees (`task/<task_id>` branch, isolated `state.json` and OS lock).
+- **Tier 2 (spec)**: requires an `APPROVED` spec in `docs/specs/` → `task start <spec> [--worktree]` → Executor (TDD + verify) → `task review` → Reviewer in fresh context writes `REVIEW.md` → human commits → `task done [--worktree TARGET]`. Parallel tasks run safely in sibling `<parent>/<repo>-worktrees/<task_id>` worktrees (`task/<task_id>` branch, isolated `state.json` and OS lock).
+- **Autonomous mode (opt-in, [ADR 0009](adr/0009-autonomous-mode.md))**: opt-in at project (`autonomy.enabled`), queue (`docs/BACKLOG.md`), and session (`ai-guard auto start`) boundaries. Picks ready `APPROVED` Tier 2 specs without protected-file overlap (`needs-human` otherwise) into `<branch_prefix><task_id>` worktrees, runs `verify`, `auto review` (local cross-vendor CLI) and/or `ai-guard/review` (CI), and `auto ship` (rebase, 5 `AI-*` trailers, PR + optional auto-merge, worktree cleanup); budgets, rebase conflicts, or `ai-guard auto stop` park work safely as `stuck` without deleting commits.
 
 ## 11. Versioning and distribution
 
@@ -227,6 +241,7 @@ stateDiagram-v2
 | [0006](adr/0006-attestation-fingerprint.md) | Staging-stable tree fingerprint |
 | [0007](adr/0007-spec-front-matter.md) | Stdlib-parsable spec front-matter |
 | [0008](adr/0008-human-only-commands.md) | Human-only commands through harness approval prompts |
+| [0009](adr/0009-autonomous-mode.md) | Optional autonomous mode (auto-PR) |
 
 ## 14. Known limitations and open items
 

@@ -63,11 +63,12 @@ Path: `$(git rev-parse --git-dir)/ai-guard/state.json`. This is per worktree, so
   "unlocked": false,
   "started": "2026-11-28T16:00:00+07:00",
   "worktree": false,
-  "worktree_branch": null
+  "worktree_branch": null,
+  "auto": false
 }
 ```
 
-`phase` ∈ `idle | execute | review`. `tier`, `spec`, `spec_sha256`, `executor`, `worktree_branch` may be `null`. `worktree` defaults to `false` (optional for backward compatibility; `true` only for `task start --worktree`; see [task-worktree.md](task-worktree.md)).
+`phase` ∈ `idle | execute | review`. `tier`, `spec`, `spec_sha256`, `executor`, `worktree_branch` may be `null`. `worktree` and `auto` default to `false` (optional for backward compatibility; `worktree: true` for `task start --worktree`, see [task-worktree.md](task-worktree.md); `auto: true` for autonomous tasks, see [autonomy.md](autonomy.md)).
 
 ### 2.4 Commands
 
@@ -144,8 +145,8 @@ Signature: `pre_edit_decision(policy, state, spec, path, *, path_exists, extra_p
 | :--- | :--- |
 | idle | Protected files (unless `unlocked`); `.verify/**` |
 | execute, Tier 1 | Protected files (unless `unlocked`); `.verify/**` |
-| execute, Tier 2 | Protected files (unless `unlocked`); `.verify/**`; the active spec; paths outside the touch scope (§2.5 rules; a new file needs a `+glob`) |
-| review | Everything except `.verify/REVIEW.md` |
+| execute, Tier 2 | Protected files (unless `unlocked`); `.verify/**`; the active spec; paths outside the touch scope (§2.5 rules; a new file needs a `+glob`); `autonomy.backlog` during active autonomous runs |
+| review | Everything except `.verify/REVIEW.md` (when `state.auto` is `true`, `.verify/REVIEW.md` is also denied; see [autonomy.md](autonomy.md)) |
 
 ## 3. Edge cases
 

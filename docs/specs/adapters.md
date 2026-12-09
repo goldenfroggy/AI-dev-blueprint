@@ -66,20 +66,22 @@ class Decision:
 
 | Class | Patterns (heuristic) | Decision |
 | :--- | :--- | :--- |
-| Bypass | `git ... commit ... --no-verify` or ` -n` flag; any `core.hooksPath` change (`git config`, `git -c`) | `deny` |
+| Bypass | `git ... commit ... --no-verify` or ` -n` flag; any `core.hooksPath` change (`git config`, `git -c`); when `autonomy.enabled`: unsafe `git push` (`--force`/`-f`/`--force-with-lease`/`+refspec`/`base` branch/`--tags`/`--delete`/`--no-verify`) (see [autonomy.md](autonomy.md)) | `deny` |
 | Tamper | Command mentions a protected path, `.verify/`, or `.git/ai-guard` **and** contains a mutating token: `chmod`, `attrib`, `icacls`, `IsReadOnly`, `Set-ItemProperty`, `rm`, `del`, `Remove-Item`, `mv`, `Move-Item`, `cp`, `Copy-Item`, `>`, `>>`, `tee`, `sed -i`, `Set-Content`, `Out-File`, `Add-Content` | `deny` |
 | Project | Any regex in `.blueprint.json` `deny_extra` | `deny` |
-| Human-only | `ai-guard unlock`, `ai-guard task start`, `ai-guard task done`, `git commit`, `git push` | `ask` |
+| Human-only | `ai-guard unlock`, `ai-guard task start`, `ai-guard task done`, `ai-guard auto start`, `ai-guard auto resume`, `git commit`, `git push` | `ask` |
 | Other | — | `neutral` |
 
 **PostEdit:** run the guardrail scan for the edited paths (diff versus `HEAD`, or the whole file if untracked). Findings → `deny` with the finding lines as the reason. No findings → `neutral`.
 
 **Stop:**
 
-- Phase ≠ execute → `neutral`.
-- `REPORT.md` exists and its fingerprint = current → `neutral`.
-- Else, `loop_guard` true → `neutral`, plus a warning on stderr.
-- Else → `deny` with `Run ai-guard verify until green before finishing. Stop and report if blocked by ambiguity.`
+- Active non-stopped autonomous session (`autonomy.enabled` and `auto-state.json` `active` and not `stopped`/`AUTO_STOP`) → drive `auto next` → `verify` → `auto review` → `auto ship` until queue complete, budget exhausted, or `loop_guard` true; see [autonomy.md](autonomy.md).
+- Otherwise (manual sessions):
+  - Phase ≠ execute → `neutral`.
+  - `REPORT.md` exists and its fingerprint = current → `neutral`.
+  - Else, `loop_guard` true → `neutral`, plus a warning on stderr.
+  - Else → `deny` with `Run ai-guard verify until green before finishing. Stop and report if blocked by ambiguity.`
 
 **Failure policy:** an exception in `PreEdit` / `PreShell` → `deny` with `ai-guard internal error: <message> (run 'ai-guard doctor' to check the installation)`. An exception in `PostEdit` / `Stop` → `neutral`, plus a warning. The floor catches anything missed.
 
@@ -215,6 +217,7 @@ Prints `[ok|warn|fail] <check>: <detail>`. Every `[fail]` and `[warn]` item must
 | Per harness: generated hook config present → active layers | Yes | No |
 | Antigravity: reminder to check the terminal policy manually | Yes (warn) | No |
 | Task state readable; `HEAD` descends from `base` | Yes | No |
+| Autonomy (`autonomy-*`, when `autonomy.enabled`): reviewer config, `gh` auth, `base` ruleset/protection, remote `autonomy-paused` issue; see [autonomy-ci.md](autonomy-ci.md) | Yes | No |
 
 ## 3. Edge cases
 

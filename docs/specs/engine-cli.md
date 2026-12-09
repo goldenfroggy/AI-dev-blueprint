@@ -33,17 +33,25 @@ touch:
 | :--- | :--- | :--- | :--- |
 | `ai-guard --version` | Any | Print the engine version | this |
 | `ai-guard doctor [--ci]` | Any | Environment and layer report | adapters |
-| `ai-guard check --working \| --staged \| --range A...B` | Any | Guardrails (`--staged` = full pre-commit pipeline) | guardrails-lock, verify-attestation |
+| `ai-guard check --working \| --staged \| --range A...B \| --pre-push` | Any | Guardrails (`--staged` = pre-commit pipeline; `--pre-push` = opt-in pre-push gate) | guardrails-lock, verify-attestation, autonomy |
 | `ai-guard lock` | Any | Apply read-only to protected files | guardrails-lock |
 | `ai-guard unlock` | Human only | Remove read-only | guardrails-lock |
 | `ai-guard status` | Any | Lock state and task state | guardrails-lock |
 | `ai-guard verify [--fast] [--runtime] [--no-report]` | Any | Run checks, write `REPORT.md` (`--runtime` runs runtime media checks; mutually exclusive with `--fast`) | verify-attestation, stack-media |
-| `ai-guard ci --base REF` | CI | Full floor run | ci |
+| `ai-guard ci --base REF [--head-ref BRANCH]` | CI | Full floor run (plus autonomous PR checks on `<branch_prefix>*`) | ci, autonomy-ci |
 | `ai-guard task start SPEC \| --micro [--executor VENDOR/MODEL] [--worktree]` | Human only | Enter the execute phase (optionally in an isolated sibling worktree) | task-workflow, task-worktree |
 | `ai-guard task review` | Any | Write the review bundle, enter the review phase | task-workflow |
 | `ai-guard task resume` | Any | Review → execute | task-workflow |
 | `ai-guard task done [--abort] [--worktree TARGET]` | Human only | Return to idle, clean `.verify/` (and safely remove managed worktree) | task-workflow, task-worktree |
 | `ai-guard task status` | Any | Print task state | task-workflow |
+| `ai-guard auto start [--executor VENDOR/MODEL]` | Human only | Start an opt-in autonomous session | autonomy |
+| `ai-guard auto resume [--spec PATH]` | Human only | Clear `AUTO_STOP` and resume (optionally reset a `stuck`/`needs_human` spec) | autonomy |
+| `ai-guard auto next` | Agent / Human | Pick next ready backlog item into a `<branch_prefix><task_id>` worktree | autonomy |
+| `ai-guard auto review` | Agent / Human | Run headless cross-vendor reviewer CLI and write `.verify/REVIEW.md` | autonomy |
+| `ai-guard auto ship` | Agent / Human | Verify, rebase, commit with trailers, push `<branch_prefix><task_id>`, open PR | autonomy, autonomy-ci |
+| `ai-guard auto status` | Any | Print autonomous run and queue status | autonomy |
+| `ai-guard auto stop [--reason TEXT]` | Any | Activate `AUTO_STOP` kill switch without deleting worktrees | autonomy |
+| `ai-guard auto ci-review --base REF --head-ref BRANCH [--pr N] [--comment]` | CI | Run headless HTTP cross-vendor CI reviewer on `<branch_prefix>*` PRs | autonomy-ci |
 | `ai-guard hook HARNESS EVENT` | Harness | Hook entry point | adapters |
 | `ai-guard adapters sync [--check]` | Human | Generate or check adapter files | adapters |
 
@@ -96,6 +104,7 @@ The v2 `clean-plan` command is folded into `task done`.
 | `tier1_max_lines` | No | int | Default 30 |
 | `media` | No | object | Optional media verification config (`paths` default `[".verify/media/**"]`, stream/duration/codec constraints); see [stack-media.md](stack-media.md) |
 | `clean_code` | No | object | Optional Python clean-code gates (`coverage` + `vulture`, both disabled by default); see [clean-code-gates.md](clean-code-gates.md) |
+| `autonomy` | No | object | Optional autonomous auto-PR mode (`enabled: false` by default, `review_gates`, `budgets`, `reviewers`, `ci_review`); see [autonomy.md](autonomy.md) and [autonomy-ci.md](autonomy-ci.md) |
 
 Unknown keys → exit 3 naming the key (catches typos). Missing required keys → exit 3.
 

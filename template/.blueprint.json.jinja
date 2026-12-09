@@ -1,6 +1,6 @@
 {%- set parts = engine_series.split('.') -%}
 {%- set next_minor = parts[0] ~ '.' ~ ((parts[1] | int) + 1) -%}
-{%- set min_engine = '0.1.5' if ('csharp' in stacks and engine_series == '0.1') else engine_series -%}
+{%- set min_engine = '0.1.6' if (enable_autonomy and engine_series == '0.1') else ('0.1.5' if ('csharp' in stacks and engine_series == '0.1') else engine_series) -%}
 {%- set protected = [".githooks/*", ".blueprint.json", ".copier-answers.yml", ".gitattributes", ".gitignore", "AGENTS.md", "docs/prompts/*", ".github/workflows/*"] -%}
 {%- if 'python' in stacks -%}
   {%- set protected = protected + ["pyproject.toml", ".importlinter"] -%}
@@ -40,5 +40,15 @@
       "min_confidence": 80,
       "whitelist": null
     }
+  }{% endif %}{% if enable_autonomy %},
+  "autonomy": {
+    "enabled": true,
+    "base": "main",
+    "branch_prefix": "ai/",
+    "backlog": "docs/BACKLOG.md",
+    "merge": "manual",
+    "review_gates": ["local"],
+    "executor": null,
+    "reviewers": {}
   }{% endif %}
 }

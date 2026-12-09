@@ -56,3 +56,7 @@ engine_source:
 enable_ci:
   type: bool
   default: true
+enable_autonomy:
+  type: bool
+  default: false
+  help: "Opt-in autonomous auto-PR mode (off by default; requires human 'ai-guard auto start' per session)."

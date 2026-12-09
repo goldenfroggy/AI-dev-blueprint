@@ -77,12 +77,16 @@ engine_source:
 enable_ci:
   type: bool
   default: true
+enable_autonomy:
+  type: bool
+  default: false
+  help: "Opt-in autonomous auto-PR mode (off by default; requires human 'ai-guard auto start' per session)."
 ```
 
 - `_tasks` need `copier copy --trust`.
 - Copier 9 replays `_tasks` inside non-git temporary directories (`old_copy` / `new_copy`) during `copier update`, so all `_tasks` are gated to `_copier_operation == 'copy'`. Update sequence: `ai-guard unlock` → `copier update --trust --vcs-ref <tag>` → `ai-guard adapters sync` (if needed) → `ai-guard verify` → commit → `ai-guard lock` (projects updating from `<= template-v0.1.2` pass `--skip-tasks` once).
 - The first commit after `copy` passes the protected check because the repo has no `HEAD` yet.
-- The rendered engine range is `>=<series>,<<series with minor + 1>`, for example `>=0.1,<0.2` (or `>=0.1.5,<0.2` when `'csharp' in stacks` and `engine_series == '0.1'`).
+- The rendered engine range is `>=<series>,<<series with minor + 1>`, for example `>=0.1,<0.2` (or `>=0.1.6,<0.2` when `enable_autonomy` and `engine_series == '0.1'`, taking precedence over `>=0.1.5,<0.2` for `'csharp' in stacks`).
 
 ### 2.2 Rendered file set
 
@@ -94,16 +98,23 @@ template/
 ├── .gitignore.jinja                # .verify/ + per-stack ignores
 ├── README.md.jinja                 # Setup, workflow overview, GitHub branch protection (ci.md §2.3)
 ├── AGENTS.md
-├── .githooks/pre-commit            # "#!/bin/sh" + "exec ai-guard check --staged"
-├── {% if enable_ci %}.github{% endif %}/workflows/ai-guard.yml.jinja
+├── .githooks/
+│   ├── pre-commit                    # "#!/bin/sh" + "exec ai-guard check --staged"
+│   └── {% if enable_autonomy %}pre-push{% endif %}  # "#!/bin/sh" + "exec ai-guard check --pre-push \"$@\""
+├── {% if enable_ci %}.github{% endif %}/workflows/
+│   ├── ai-guard.yml.jinja
+│   ├── {% if enable_autonomy is defined and enable_autonomy %}ai-review.yml{% endif %}.jinja
+│   └── {% if enable_autonomy is defined and enable_autonomy %}ai-red-main.yml{% endif %}.jinja
 ├── docs/
 │   ├── ARCHITECTURE.md             # Module map and forbidden cross-imports (filled at kickoff)
 │   ├── FEATURE_MAP.md
+│   ├── {% if enable_autonomy %}BACKLOG.md{% endif %}  # Starter autonomous queue (not in protected_files)
 │   ├── specs/_TEMPLATE.md
 │   └── prompts/
 │       ├── 00-kickoff.md
 │       ├── 01-interview.md
-│       └── 02-review.md
+│       ├── 02-review.md
+│       └── {% if enable_autonomy %}03-autonomous.md{% endif %}
 ├── {% if 'python' in stacks %}pyproject.toml{% endif %}.jinja
 ├── {% if 'python' in stacks %}.importlinter{% endif %}.jinja
 ├── {% if 'python' in stacks %}src{% endif %}/{{ package_name }}/
@@ -152,6 +163,7 @@ Windows: Git for Windows runs `.githooks/pre-commit` through its bundled `sh`. `
 
 - When `'media' in stacks`, `.blueprint.json` emits `"media": {"paths": [".verify/media/**"]}` and `README.md` documents FFmpeg and `ai-guard verify --runtime`, with no additional stack source files rendered.
 - When `'python' in stacks and enable_clean_code_gates`, `.blueprint.json` emits `"clean_code"` enabling `coverage` (`min_percent: 80`) and `vulture` (`min_confidence: 80`), `pyproject.toml` appends `"pytest-cov"` and `"vulture"` to `[dependency-groups] dev`, `.gitignore` includes `.coverage` / `.coverage.*`, and `README.md` documents the clean-code gates.
+- When `enable_autonomy` is `true`, `.blueprint.json` raises `engine` to `>=0.1.6,<0.2` (for `engine_series == '0.1'`) and emits `"autonomy"` (`enabled: true`, `merge: "manual"`, `review_gates: ["local"]`, `executor: null`, `reviewers: {}`), while rendering `.githooks/pre-push`, `docs/BACKLOG.md` (not in `protected_files`; locked by `PreEdit` during active runs), `docs/prompts/03-autonomous.md`, `ai-review.yml` / `ai-red-main.yml` (when `enable_ci`), and the autonomous setup guide in `README.md`. When `false` (default), none of these are emitted.
 
 ### 2.3 `AGENTS.md` outline (< 120 lines, English)
 
@@ -161,7 +173,8 @@ Windows: Git for Windows runs `.githooks/pre-commit` through its bundled `sh`. `
 4. Executor loop: TDD → `ai-guard verify` → at most 3 self-fix attempts → otherwise stop and report.
 5. Safety valves: Stop-on-Ambiguity; Config Immutability (protected files, permissions, tests, commits).
 6. Reviewer protocol: fresh context, read only `.verify/REVIEW_BUNDLE.md`, write `.verify/REVIEW.md`.
-7. Pointers: `docs/ARCHITECTURE.md`, `docs/specs/`, `docs/prompts/`.
+7. Autonomous mode (opt-in): concise pointer to `auto start`/`resume`, `auto next` → `verify` → `auto review` → `auto ship`, `auto stop`/`status`.
+8. Pointers: `docs/ARCHITECTURE.md`, `docs/specs/`, `docs/prompts/`, `docs/BACKLOG.md` (when enabled).
 
 The guardrail pattern list is **not** repeated in `AGENTS.md`; the engine enforces it.
 
@@ -172,6 +185,7 @@ The guardrail pattern list is **not** repeated in `AGENTS.md`; the engine enforc
 | `00-kickoff.md` | `[Planner]` | Fill `docs/ARCHITECTURE.md`; propose `.importlinter` / `.dependency-cruiser.cjs` / `*.csproj` `<ProjectReference>` boundaries (the human unlocks to apply) |
 | `01-interview.md` | `[Planner]` | Reverse interview, then `docs/specs/<feature>.md` with `status: DRAFT` and a complete `touch` list |
 | `02-review.md` | `[Reviewer]` | Checklist (spec conformance, test quality, scope, edge cases, evidence) and the `REVIEW.md` format |
+| `03-autonomous.md` | `[Executor]` | Opt-in autonomous loop runbook for hookless harnesses and unattended sessions (`auto next` → `verify` → `auto review` → `auto ship`) |
 
 ### 2.5 `docs/specs/_TEMPLATE.md`
 
@@ -197,7 +211,7 @@ Front-matter `status: DRAFT`, `tier: 2`, `touch:` (task-workflow §2.2), followe
 - `enable_ci: false` → no workflow file; `.github/workflows/*` stays in `protected_files` (harmless).
 - `package_name` is not a valid Python identifier (or `csharp_project_name` is not a valid ASCII C# identifier) → Copier validator error.
 - Generation on Windows: `.gitattributes` keeps hooks with LF endings.
-- Windows authoring: `template/.githooks/pre-commit` must be tracked in git with mode `100755` (`git update-index --chmod=+x template/.githooks/pre-commit`) so POSIX/Linux git executes the hook instead of ignoring it.
+- Windows authoring: `template/.githooks/pre-commit` (and `template/.githooks/{% if enable_autonomy %}pre-push{% endif %}`) must be tracked in git with mode `100755` (`git update-index --chmod=+x ...`) so POSIX/Linux git executes the hooks instead of ignoring them.
 
 ## 4. File Touch Map
 
