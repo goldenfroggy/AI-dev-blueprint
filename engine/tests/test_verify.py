@@ -353,7 +353,7 @@ class StackRunnerTests(unittest.TestCase):
         self.assertIn(".NET 10 SDK", str(ctx_fnf.exception))
 
     def test_csharp_stack_failure_fix_hints(self) -> None:
-        for name in ("dotnet-format", "dotnet-build", "dotnet-test"):
+        for name in ("dotnet-restore", "dotnet-format", "dotnet-build", "dotnet-test"):
             with self.subTest(check=name):
                 entry = CheckRunResult(
                     name=name,
@@ -365,6 +365,129 @@ class StackRunnerTests(unittest.TestCase):
                 formatted = format_stack_failure(entry)
                 self.assertIn(f"check failed: {name} (exit 1)", formatted)
                 self.assertIn("fix:", formatted)
+
+    def _make_csharp_repo(
+        self,
+        root: Path,
+        *,
+        restored: bool,
+        lockfile: bool = False,
+    ) -> None:
+        proj_dir = root / "src" / "Demo.Core"
+        proj_dir.mkdir(parents=True)
+        (proj_dir / "Demo.Core.csproj").write_text("<Project />", encoding="utf-8")
+        if restored:
+            obj_dir = proj_dir / "obj"
+            obj_dir.mkdir()
+            (obj_dir / "project.assets.json").write_text("{}", encoding="utf-8")
+        if lockfile:
+            (proj_dir / "packages.lock.json").write_text("{}", encoding="utf-8")
+
+    def test_csharp_lazy_restore_with_lockfile_runs_once(self) -> None:
+        for fast_only, expected_checks in (
+            (True, ["dotnet-format"]),
+            (False, ["dotnet-format", "dotnet-build", "dotnet-test"]),
+        ):
+            with self.subTest(fast_only=fast_only):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    self._make_csharp_repo(root, restored=False, lockfile=True)
+                    calls: list[list[str]] = []
+
+                    def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                        calls.append(list(argv))  # type: ignore[arg-type]
+                        return 0, "ok\n"
+
+                    res = run_stack_checks(
+                        root,
+                        ["csharp"],
+                        fast_only=fast_only,
+                        runner=fake_runner,
+                    )
+                    self.assertTrue(res.passed)
+                    self.assertEqual([r.name for r in res.results], expected_checks)
+                    self.assertEqual(
+                        calls[0],
+                        ["dotnet", "restore", "--locked-mode"],
+                    )
+                    self.assertEqual(len(calls), 1 + len(expected_checks))
+
+    def test_csharp_lazy_restore_without_lockfile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_csharp_repo(root, restored=False, lockfile=False)
+            calls: list[list[str]] = []
+
+            def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                calls.append(list(argv))  # type: ignore[arg-type]
+                return 0, "ok\n"
+
+            res = run_stack_checks(root, ["csharp"], fast_only=True, runner=fake_runner)
+            self.assertTrue(res.passed)
+            self.assertEqual([r.name for r in res.results], ["dotnet-format"])
+            self.assertEqual(
+                calls,
+                [
+                    ["dotnet", "restore"],
+                    ["dotnet", "format", "--verify-no-changes", "--no-restore"],
+                ],
+            )
+
+    def test_csharp_lazy_restore_skipped_when_assets_exist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_csharp_repo(root, restored=True, lockfile=True)
+            calls: list[list[str]] = []
+
+            def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                calls.append(list(argv))  # type: ignore[arg-type]
+                return 0, "ok\n"
+
+            res = run_stack_checks(root, ["csharp"], runner=fake_runner)
+            self.assertTrue(res.passed)
+            self.assertEqual(
+                [r.name for r in res.results],
+                ["dotnet-format", "dotnet-build", "dotnet-test"],
+            )
+            self.assertTrue(all(cmd[1] != "restore" for cmd in calls))
+
+    def test_csharp_lazy_restore_failure_stops_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_csharp_repo(root, restored=False, lockfile=True)
+            calls: list[list[str]] = []
+
+            def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                calls.append(list(argv))  # type: ignore[arg-type]
+                return 1, "NU1004: lock file mismatch\n"
+
+            res = run_stack_checks(root, ["csharp"], runner=fake_runner)
+            self.assertFalse(res.passed)
+            self.assertEqual(calls, [["dotnet", "restore", "--locked-mode"]])
+            self.assertIsNotNone(res.failed)
+            assert res.failed is not None
+            self.assertEqual(res.failed.name, "dotnet-restore")
+            formatted = format_stack_failure(res.failed)
+            self.assertIn("check failed: dotnet-restore (exit 1)", formatted)
+            self.assertIn("fix:", formatted)
+
+    def test_csharp_lazy_restore_not_called_when_earlier_stack_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_csharp_repo(root, restored=False, lockfile=True)
+            calls: list[list[str]] = []
+
+            def fake_runner(argv: object, _cwd: Path) -> tuple[int, str]:
+                calls.append(list(argv))  # type: ignore[arg-type]
+                return 1, "ruff failed\n"
+
+            res = run_stack_checks(root, ["python", "csharp"], runner=fake_runner)
+            self.assertFalse(res.passed)
+            self.assertIsNotNone(res.failed)
+            assert res.failed is not None
+            self.assertEqual(res.failed.name, "ruff-lint")
+            self.assertEqual(len(calls), 1)
+            self.assertNotEqual(calls[0][0], "dotnet")
 
     def test_clean_code_stack_checks_coverage_env_isolation_and_hints(self) -> None:
         cc = CleanCodeConfig(

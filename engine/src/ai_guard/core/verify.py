@@ -27,6 +27,7 @@ from ai_guard.core.review import check_review_gate
 from ai_guard.core.spec_gate import run_task_gate
 from ai_guard.core.state import TaskState, load_state
 from ai_guard.stacks import Check, get_stack_checks
+from ai_guard.stacks.csharp import csharp_restore_argv_if_needed
 from ai_guard.stacks.media import MediaFileEvidence, run_media_decode, run_media_probe
 
 REPORT_REL_PATH = Path(".verify") / "REPORT.md"
@@ -53,6 +54,7 @@ _STACK_FIX_HINTS: dict[str, str] = {
     "depcruise": "Fix the layer or circular dependency violation so imports respect .dependency-cruiser.cjs.",
     "tsc": "Fix the TypeScript compiler errors at the reported file and line numbers (or run 'npm exec --no -- tsc --noEmit').",
     "vitest": "Fix the failing implementation or test assertions so 'npm exec --no -- vitest run' passes.",
+    "dotnet-restore": "Fix the NuGet restore errors reported above (or run 'dotnet restore'; if packages.lock.json drifted, run 'dotnet restore --force-evaluate').",
     "dotnet-format": "Fix formatting or analyzer style violations (or run 'dotnet format'); if restore assets are missing, run 'dotnet restore'.",
     "dotnet-build": "Fix the C# compiler or analyzer errors reported above (or run 'dotnet build --no-restore -warnaserror'); if restore assets are missing, run 'dotnet restore'.",
     "dotnet-test": "Fix the failing implementation or test assertions so 'dotnet test --no-build' passes.",
@@ -232,8 +234,31 @@ def run_stack_checks(
     active_media_config = MediaConfig() if media_config is None else media_config
     results: list[CheckRunResult] = []
     media_evidence: tuple[MediaFileEvidence, ...] = ()
+    csharp_restore_checked = False
 
     for check in checks:
+        if not csharp_restore_checked and check.name.startswith("dotnet-"):
+            csharp_restore_checked = True
+            restore_argv = csharp_restore_argv_if_needed(repo_root)
+            if restore_argv is not None:
+                restore_start = time.monotonic()
+                restore_rc, restore_output = exec_fn(restore_argv, repo_root)
+                restore_elapsed = time.monotonic() - restore_start
+                if restore_rc != 0:
+                    restore_entry = CheckRunResult(
+                        name="dotnet-restore",
+                        argv=tuple(restore_argv),
+                        returncode=restore_rc,
+                        seconds=restore_elapsed,
+                        output_tail=_tail_lines(restore_output),
+                    )
+                    results.append(restore_entry)
+                    return StackRunResult(
+                        passed=False,
+                        results=tuple(results),
+                        failed=restore_entry,
+                    )
+
         start = time.monotonic()
         if check.name == "media-probe":
             returncode, output, media_evidence = run_media_probe(
