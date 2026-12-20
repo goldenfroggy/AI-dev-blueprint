@@ -29,6 +29,7 @@ from ai_guard.core.lock import (
 from ai_guard.core.policy import POLICY_FILENAME, Policy, PolicyError, load_policy
 from ai_guard.core.state import StateError, TaskState, load_state
 from ai_guard.core.version import satisfies
+from ai_guard.stacks.csharp import find_csharp_projects, find_missing_restore_projects
 
 DoctorStatus = Literal["ok", "warn", "fail"]
 
@@ -314,28 +315,7 @@ def _check_csharp_restore(repo_root: Path) -> DoctorCheck:
             fix=restore_fix,
         )
 
-    csprojs: list[Path] = []
-    for folder_name in ("src", "tests"):
-        folder = repo_root / folder_name
-        if not folder.is_dir() or folder.is_symlink():
-            continue
-        for dirpath, dirnames, filenames in os.walk(
-            folder, topdown=True, followlinks=False
-        ):
-            current_dir = Path(dirpath)
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in ("bin", "obj") and not (current_dir / d).is_symlink()
-            ]
-            for filename in filenames:
-                if not filename.endswith(".csproj"):
-                    continue
-                full = current_dir / filename
-                if full.is_file() and not full.is_symlink():
-                    csprojs.append(full)
-
-    csprojs.sort(key=lambda p: p.relative_to(repo_root).as_posix())
+    csprojs = find_csharp_projects(repo_root)
     if not csprojs:
         return DoctorCheck(
             "dotnet-restore",
@@ -346,8 +326,7 @@ def _check_csharp_restore(repo_root: Path) -> DoctorCheck:
 
     missing = [
         csproj.relative_to(repo_root).as_posix()
-        for csproj in csprojs
-        if not (csproj.parent / "obj" / "project.assets.json").is_file()
+        for csproj in find_missing_restore_projects(csprojs)
     ]
     if missing:
         return DoctorCheck(
